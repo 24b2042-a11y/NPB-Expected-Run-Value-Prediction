@@ -3,8 +3,9 @@ app.py — NPB 得点期待値予測アプリ
 
 構成:
   1. メインページ … 得点期待値予測 + 選手個人成績
-  2. 選手成績ページ … 打者・投手の成績を選んで閲覧
-  3. 設定ページ   … データ取得・更新
+  2. 試合シミュレーション / 条件別 wOBA
+  3. 選手成績ページ … 打者・投手の成績を選んで閲覧
+  データの取得・更新は手元のスクリプト（scraper.py など。README 参照）で行う
 """
 import streamlit as st
 import pandas as pd
@@ -18,12 +19,12 @@ import importlib
 # Streamlit Cloud は、GitHub に push された新しい app.py を実行しても、前回読み込んだ
 # 古い core.py などをメモリ（sys.modules）に残したままにすることがある。その状態で
 # 新しく追加した名前を import すると ImportError になるため、自作モジュールは毎回
-# 読み込み直す。依存する順（scraper → core → game_sim → github_sync → player_scraper）に
+# 読み込み直す。依存する順（core → game_sim → github_sync）に
 # 1つずつ「読み込み直してから次を import する」こと。まとめて import してから reload すると、
 # game_sim の import 時点ではまだ古い core が残っていて ImportError になる（2026-11-26）。
 import sys
 _LOCAL_MODULES = []
-for _name in ('scraper', 'core', 'game_sim', 'github_sync', 'player_scraper'):
+for _name in ('core', 'game_sim', 'github_sync'):
     _LOCAL_MODULES.append(importlib.reload(sys.modules[_name]) if _name in sys.modules
                           else importlib.import_module(_name))
 
@@ -38,7 +39,7 @@ CODE_VERSION = hashlib.md5(b''.join(
 from core import (
     build_model_from_dfs, predict_type_one, predict_type_all, find_batter_id, team_pitcher_weights,
     get_player_career, get_player_current_team, get_team_avg_runs_allowed,
-    normalize_name, normalize_team_name, build_batter_woba, build_season_batting,
+    normalize_name, normalize_team_name, build_season_batting,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
     woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND,
 )
@@ -51,24 +52,13 @@ import game_sim
 # core.normalize_name() で正規化してから比較する。単純な文字列一致だと、
 # 表記ゆれ（全角/半角、空白、中黒など）で「対戦データ（nf3）はあるのに
 # 実測データが表示されない」という不具合が起きるため。
-from scraper import scrape_games, collect_game_ids, update_games_table
 from github_sync import (
-    commit_game_files,
     load_details_from_github,
-    get_existing_game_ids,
-    save_batter_csv_to_github,
     load_batter_csv_from_github,
-    save_pitcher_csv_to_github,
     load_pitcher_csv_from_github,
-    save_players_csv_to_github,
     load_players_csv_from_github,
     load_games_csv_from_github,
-    save_games_csv_to_github,
-    get_legacy_game_ids,
 )
-from batter_scraper import scrape_all_batters, TEAMS as BATTER_TEAMS
-from pitcher_scraper import scrape_all_pitchers
-from player_scraper import scrape_players, collect_player_ids, merge_players
 
 st.set_page_config(
     page_title='NPB 得点期待値予測',
@@ -84,7 +74,6 @@ PLAYERS_CSV = os.path.join(BASE_DIR, 'data', 'players.csv')
 GAMES_CSV   = os.path.join(BASE_DIR, 'data', 'games.csv')   # 試合ID → 試合日
 GAMEDATA_DIR = os.path.join(BASE_DIR, 'data', 'gamedata')
 STATS_DIR = os.path.join(BASE_DIR, 'data', '2023~2025打撃データ')
-START_ID   = 2021038622   # 2026年の開幕戦（3月27日 巨人-阪神）
 CURRENT_SEASON = 2026   # 「今シーズン」として表示する年（nf3 の y=0 = 当年度のデータ）
 
 RUNNER_STR_MAP = {
@@ -148,12 +137,6 @@ def load_model(token: str | None, repo_name: str | None, branch: str | None, cod
         batter_df = pd.read_csv(BATTER_CSV, encoding='utf-8-sig')
 
     return build_model_from_dfs(dfs, batter_df, STATS_DIR, df_players, df_games)
-
-
-def reload_model():
-    load_model.clear()
-    load_season_batting.clear()
-    st.rerun()
 
 
 @st.cache_data(show_spinner='投手データを読み込んでいます...')
@@ -303,7 +286,7 @@ def page_pitcher_section(df_pitchers, opponent: str | None = None):
 
 def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: str = 'pitcher'):
     if df_pitchers is None or df_pitchers.empty:
-        st.caption('投手データがありません。「⚙️ 設定」ページの「投手成績データを更新」で取得してください。')
+        st.caption('投手データがありません。手元で `python pitcher_scraper.py` を実行して取得してください。')
         return
 
     tot = df_pitchers[df_pitchers['区分種別'] == '通算'].copy()
@@ -496,7 +479,7 @@ def render_season_leaderboard(df_season, df_pitchers):
 
     with sub_b:
         if df_season is None or df_season.empty:
-            st.caption('打者の成績データがありません。「⚙️ 設定」ページで打者データを更新してください。')
+            st.caption('打者の成績データがありません。手元で `python batter_scraper.py` を実行して取得してください。')
         else:
             teams = sorted(df_season['球団'].dropna().astype(str).unique().tolist())
             c1, c2, c3 = st.columns(3)
@@ -532,7 +515,7 @@ def render_season_leaderboard(df_season, df_pitchers):
         if df_pitchers is not None and not df_pitchers.empty:
             tot = df_pitchers[df_pitchers['区分種別'] == '通算']
         if tot is None or tot.empty:
-            st.caption('投手の成績データがありません。「⚙️ 設定」ページで投手データを更新してください。')
+            st.caption('投手の成績データがありません。手元で `python pitcher_scraper.py` を実行して取得してください。')
         else:
             teams = sorted(tot['球団'].dropna().astype(str).unique().tolist())
             c1, c2, c3 = st.columns(3)
@@ -653,7 +636,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     st.title('⚾ 得点期待値予測')
     if type_model is None:
         st.error('相性モデルを作れませんでした（打席データに打者ID・投手ID の列がありません）。'
-                 '「⚙️ 設定」の「既存試合の再取得」を実行してください。')
+                 '手元で `python scraper.py --refetch` を実行してください。')
         st.stop()
     lg, k = type_model['lg'], type_model['k']
     st.caption(f'使用データ: レギュラーシーズン {n_games} 試合 / {n_pa:,} 打席  |  リーグ平均 wOBA: {lg:.3f}')
@@ -921,547 +904,6 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     page_pitcher_section(df_pitchers, opponent)
 
 
-# ============================================================
-# 打者・投手データの更新処理（個別ボタン・一括ボタンの共通部分）
-#   取得 → 検証 → GitHub へ保存 を行い、(成功したか, メッセージ) を返す。
-#   一括更新で片方が失敗しても、もう片方を続けられるよう例外は外に出さない。
-# ============================================================
-BATTER_REQUIRED_COLS  = ['区分種別', '選手名', '区分名', '球団', '試合', '打席',
-                         '安打', '2B', '3B', '本塁', '四球', '死球', '敬遠', '犠打']
-PITCHER_REQUIRED_COLS = ['選手名', '選手名_key', 'TM', '区分種別', '区分名',
-                         '投球回', '被打者', '被安', '三振', '四球', '防御率']
-SHRINK_LIMIT = 0.8   # 既存データより選手数がこの割合を下回ったら、不完全な取得とみなす
-
-
-def _check_batter_df(df_new: pd.DataFrame, df_old: pd.DataFrame | None) -> list[str]:
-    """取得した打者データに問題がないか調べ、問題の説明を返す（空なら問題なし）"""
-    problems = []
-    missing = [c for c in BATTER_REQUIRED_COLS if c not in df_new.columns]
-    if missing:
-        return [f'必要な列がありません: {", ".join(missing)}（サイト構造の変更、または表の取りこぼしの可能性）']
-
-    # 球団の欠け: 2026-11-19 に一部球団の取得失敗が黙って保存され、12球団→4球団になったことへの対策
-    for msg in df_new.attrs.get('failed_teams', []):
-        problems.append(f'取得できなかった球団があります: {msg}（このまま保存すると、その球団の打者が消えます）')
-    expected = {t[0] for t in BATTER_TEAMS}
-    got = set(df_new['球団'].dropna().unique())
-    if got != expected:
-        problems.append(f'球団がそろっていません（{len(got)}/{len(expected)}）。欠け: {", ".join(sorted(expected - got))}')
-    n_fp = len(df_new.attrs.get('failed_players', []))
-    if n_fp:
-        problems.append(f'詳細ページを取得できなかった選手が {n_fp} 人います')
-
-    # 四球・死球・敬遠・犠打は2つ目の表にある列。取りこぼすと wOBA が低く出る
-    for c in ('四球', '死球', '敬遠', '犠打'):
-        if pd.to_numeric(df_new[c], errors='coerce').notna().mean() < 0.9:
-            problems.append(f'「{c}」列の欠損が多い（2つ目の表を取りこぼしている可能性）')
-
-    if df_old is not None and '選手名' in df_old.columns:
-        n_old, n_new = df_old['選手名'].nunique(), df_new['選手名'].nunique()
-        if n_old > 0 and n_new < n_old * SHRINK_LIMIT:
-            problems.append(f'選手数が既存データ（{n_old} 人）より大きく減っています（{n_new} 人）。取得が途中で欠けた可能性')
-    return problems
-
-
-def _check_pitcher_df(df_new: pd.DataFrame, df_old: pd.DataFrame | None) -> list[str]:
-    problems = []
-    failed_teams = df_new.attrs.get('failed_teams', [])
-    if failed_teams:
-        problems.append(f'取得できなかった球団があります: {", ".join(failed_teams)}（このまま保存すると、その球団の投手が消えます）')
-
-    missing = [c for c in PITCHER_REQUIRED_COLS if c not in df_new.columns]
-    if missing:
-        problems.append(f'必要な列がありません: {", ".join(missing)}')
-        return problems
-
-    keys_new = df_new[['選手名_key', 'TM']].drop_duplicates().shape[0]
-    n_failed = len(df_new.attrs.get('failed_players', []))
-    if keys_new and n_failed / keys_new > 0.3:
-        problems.append(f'個別ページを取得できなかった投手が多い（{n_failed}/{keys_new} 人）。対戦相手別・球場別が欠けます')
-
-    if df_old is not None and {'選手名_key', 'TM'}.issubset(df_old.columns):
-        keys_old = df_old[['選手名_key', 'TM']].drop_duplicates().shape[0]
-        if keys_old > 0 and keys_new < keys_old * SHRINK_LIMIT:
-            problems.append(f'投手数が既存データ（{keys_old} 人）より大きく減っています（{keys_new} 人）')
-    return problems
-
-
-def _update_batters(gh_cfg: dict, sleep_sec: float) -> tuple[bool, str]:
-    progress_bar = st.progress(0, text='[打者] 準備中...')
-    log_area = st.empty()
-
-    def on_progress(ti, n_teams, team_name, pi, n_players, player_name):
-        pct = (ti + pi / max(n_players, 1)) / n_teams
-        progress_bar.progress(min(pct, 1.0), text=f'[打者][{team_name}] {player_name} ({pi}/{n_players})')
-        log_area.text(f'{team_name}: {player_name} を取得中 ({ti + 1}/{n_teams} 球団)')
-
-    try:
-        with st.spinner('打者データを取得中...'):
-            df_new = scrape_all_batters(sleep_sec=sleep_sec, on_progress=on_progress)
-    except Exception as e:
-        return False, f'打者データの取得中にエラーが出ました: {type(e).__name__}: {e}'
-    progress_bar.progress(1.0, text='[打者] 取得完了')
-    log_area.empty()
-
-    if df_new is None or df_new.empty:
-        return False, 'データを取得できませんでした。サイト構造が変わっている可能性があります。'
-
-    n_players = df_new['選手名'].nunique() if '選手名' in df_new.columns else 0
-    st.caption(f'取得結果: {n_players} 選手 / {len(df_new):,} 行')
-    try:
-        _, lg = build_batter_woba(df_new)
-        st.caption(f'取得データで計算したリーグ平均 wOBA: {lg:.3f}（極端に低い・高い場合は取得に問題がある可能性）')
-    except Exception as e:
-        st.caption(f'リーグ平均 wOBA を計算できませんでした（列の不足など）: {type(e).__name__}')
-
-    try:
-        df_old = load_batter_csv_from_github(gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-    except Exception:
-        df_old = None
-
-    problems = _check_batter_df(df_new, df_old)
-    if problems:
-        for msg in problems:
-            st.warning(msg)
-        if not st.session_state.get('force_save', False):
-            return False, '検証で問題が見つかったため、GitHub のデータは更新していません（上の警告を確認してください）。'
-        st.info('「検証で問題が出ても保存する」がオンなので保存します。')
-
-    try:
-        ok, msg = save_batter_csv_to_github(
-            gh_cfg['token'], gh_cfg['repo_name'], df_new, gh_cfg['branch']
-        )
-    except Exception as e:
-        return False, f'GitHub への保存中にエラーが出ました: {type(e).__name__}: {e}'
-    if not ok:
-        return False, f'GitHub への保存に失敗しました: {msg}'
-    return True, f'{n_players} 選手分・{len(df_new):,} 行を GitHub に保存しました（{msg}）'
-
-
-def _update_pitchers(gh_cfg: dict, sleep_sec: float) -> tuple[bool, str]:
-    p_bar = st.progress(0, text='[投手] 準備中...')
-    p_log = st.empty()
-
-    def on_progress(ti, n_teams, team_name, pi, n_players, player_name):
-        pct = (ti + pi / max(n_players, 1)) / n_teams
-        p_bar.progress(min(pct, 1.0), text=f'[投手][{team_name}] {player_name} ({pi + 1}/{n_players})')
-        p_log.text(f'{team_name}: {player_name} を取得中 ({ti + 1}/{n_teams} 球団)')
-
-    try:
-        with st.spinner('投手データを取得中...'):
-            df_new = scrape_all_pitchers(sleep_sec=sleep_sec, on_progress=on_progress)
-    except Exception as e:
-        return False, f'投手データの取得中にエラーが出ました: {type(e).__name__}: {e}'
-    p_bar.progress(1.0, text='[投手] 取得完了')
-    p_log.empty()
-
-    failed_players = df_new.attrs.get('failed_players', [])
-    fail_errors    = df_new.attrs.get('errors', [])
-    if failed_players:
-        with st.expander(f'個別ページを取得できなかった投手（{len(failed_players)} 人・通算成績のみ保存）'):
-            st.write('、'.join(failed_players))
-    if fail_errors:
-        with st.expander('失敗の理由（原因調査用）', expanded=df_new.empty):
-            for msg in fail_errors:
-                st.text(msg)
-
-    if df_new.empty:
-        return False, 'データを取得できませんでした。「失敗の理由」を確認してください。'
-
-    n_p = df_new[['選手名_key', 'TM']].drop_duplicates().shape[0]
-    st.caption(f'取得結果: {n_p} 投手 / {len(df_new):,} 行')
-
-    try:
-        df_old = load_pitcher_csv_from_github(gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-    except Exception:
-        df_old = None
-
-    problems = _check_pitcher_df(df_new, df_old)
-    if problems:
-        for msg in problems:
-            st.warning(msg)
-        if not st.session_state.get('force_save', False):
-            return False, '検証で問題が見つかったため、GitHub のデータは更新していません（上の警告を確認してください）。'
-        st.info('「検証で問題が出ても保存する」がオンなので保存します。')
-
-    try:
-        ok, msg = save_pitcher_csv_to_github(
-            gh_cfg['token'], gh_cfg['repo_name'], df_new, gh_cfg['branch']
-        )
-    except Exception as e:
-        return False, f'GitHub への保存中にエラーが出ました: {type(e).__name__}: {e}'
-    if not ok:
-        return False, f'GitHub への保存に失敗しました: {msg}'
-    return True, f'{n_p} 投手分・{len(df_new):,} 行を GitHub に保存しました（{msg}）'
-
-
-def _commit_with_progress(gh_cfg: dict, collected: list[dict]) -> tuple[int, int]:
-    """試合ファイルを GitHub にコミットし、進捗を表示する"""
-    commit_bar = st.progress(0, text='コミット準備中...')
-
-    def on_progress(i, total, fname, success, msg):
-        commit_bar.progress(i / total, text=f'[{i}/{total}] {"✅" if success else "❌"} {fname}')
-
-    return commit_game_files(
-        token=gh_cfg['token'], repo_name=gh_cfg['repo_name'],
-        files=collected, branch=gh_cfg['branch'], on_progress=on_progress,
-    )
-
-
-def section_legacy_refetch(gh_cfg: dict):
-    """旧形式（投手ID・打者ID の列がない）試合ファイルを取り直す"""
-    st.subheader('🔄 既存試合の再取得（打者ID・対戦投手の列を追加）')
-    st.caption(
-        '2026-11 より前に取得した `_details.csv` には、打者ID・対戦投手（投手名・投手ID）の列がありません。'
-        '打者タイプ × 投手タイプの分析にはこの列が必要なため、一球速報を取り直して上書きします。'
-        '1 回の実行で取り直す件数を指定できます（1 試合あたり 約 2 秒 ＋ GitHub への保存 2 ファイル）。'
-        '全件を一度に取り直す場合は、ローカルで `python scraper.py --refetch` を実行して git でコミットする方が速く確実です。'
-    )
-    c1, c2 = st.columns(2)
-    with c1:
-        n_max = st.number_input('今回取り直す試合数', min_value=1, max_value=900, value=100, key='legacy_n')
-    with c2:
-        sleep_sec = st.slider('リクエスト間隔（秒）', 1.0, 5.0, 2.0, 0.5, key='legacy_sleep')
-
-    if not st.button('🔄 旧形式の試合を再取得', key='legacy_refetch'):
-        return
-
-    with st.spinner('GitHub の既存データを確認中...'):
-        legacy_ids, n_all = get_legacy_game_ids(gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-    if not legacy_ids:
-        st.success(f'全 {n_all} 試合が新形式です。再取得は不要です。')
-        return
-    targets = legacy_ids[:int(n_max)]
-    st.info(f'旧形式 **{len(legacy_ids)}** / 全 {n_all} 試合 → 今回 **{len(targets)}** 試合を再取得します。')
-
-    bar = st.progress(0, text='準備中...')
-    collected, n_ok, n_ng, n_nop = [], 0, 0, 0
-    for i, r in enumerate(scrape_games(0, 0, sleep_sec=sleep_sec, game_ids=targets)):
-        bar.progress((i + 1) / len(targets), text=f'[{i + 1}/{len(targets)}] {r["game_id"]} {r["card"]} {r["message"]}')
-        if r['status'] != 'ok':
-            n_ng += 1
-            continue
-        n_ok += 1
-        n_nop += int(r['df_details']['投手ID'].isna().sum())
-        gid, card = r['game_id'], r['card']
-        collected.append({'filename': f'{gid}_{card}_details.csv', 'df': r['df_details']})
-        if r['df_score'] is not None:
-            collected.append({'filename': f'{gid}_{card}_score.csv', 'df': r['df_score']})
-
-    st.caption(f'取得: 成功 {n_ok} / 失敗 {n_ng}　投手を特定できなかった打席: {n_nop}')
-    if not collected:
-        st.warning('保存するデータがありません。')
-        return
-    ok_cnt, fail_cnt = _commit_with_progress(gh_cfg, collected)
-    if fail_cnt == 0:
-        st.success(f'✅ {ok_cnt} ファイルを GitHub に保存しました。残りの旧形式: {len(legacy_ids) - n_ok} 試合')
-    else:
-        st.warning(f'{ok_cnt} 件成功 / {fail_cnt} 件失敗')
-    reload_model()
-
-
-def section_player_master(gh_cfg: dict):
-    """選手マスタ（投打・球速）を更新する"""
-    st.subheader('🧾 選手マスタ（投打・球速）の更新')
-    st.caption(
-        '一球速報に出てくる打者・投手について、スポナビの選手ページから **投打（右投左打など）** と '
-        '**球種別の球速（ストレート平均球速・全球種の加重平均球速）** を取得し、`data/players.csv` に保存します。'
-        '先に「既存試合の再取得」で打者ID・投手ID の列を揃えてください。'
-        '球速は選手ページの「今シーズン」の集計値です。'
-    )
-    c1, c2 = st.columns(2)
-    with c1:
-        refetch_all = st.checkbox('取得済みの選手も取り直す（球速を最新にする）', key='players_all')
-    with c2:
-        sleep_sec = st.slider('リクエスト間隔（秒）', 1.0, 5.0, 1.5, 0.5, key='players_sleep')
-
-    if not st.button('🧾 選手マスタを更新', key='players_update'):
-        return
-
-    with st.spinner('試合データと既存の選手マスタを読み込み中...'):
-        dfs, _ = load_details_from_github(gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-        try:
-            df_old = load_players_csv_from_github(gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-        except Exception:
-            df_old = None
-    ids = collect_player_ids(dfs)
-    if not ids:
-        st.warning('打者ID・投手ID のある試合データがありません。先に「既存試合の再取得」を実行してください。')
-        return
-    if df_old is not None and not refetch_all:
-        have = set(df_old['選手ID'].astype(str).str.replace(r'\.0$', '', regex=True))
-        ids = [i for i in ids if i not in have]
-    if not ids:
-        st.success('新しく取得する選手はいません。')
-        return
-
-    st.info(f'{len(ids)} 人を取得します（約 {len(ids) * sleep_sec / 60:.0f} 分）。')
-    bar = st.progress(0, text='準備中...')
-
-    def on_progress(i, n, pid, name):
-        bar.progress(i / n, text=f'[{i}/{n}] {pid} {name}')
-
-    df_new = scrape_players(ids, sleep_sec=sleep_sec, on_progress=on_progress)
-    failed = df_new.attrs.get('failed_ids', [])
-    if failed:
-        with st.expander(f'取得できなかった選手（{len(failed)} 人）'):
-            st.text('\n'.join(failed))
-    if df_new.empty:
-        st.error('選手データを取得できませんでした。')
-        return
-    if len(failed) > len(ids) * 0.3 and not st.session_state.get('force_save', False):
-        st.error('取得に失敗した選手が多いため保存を見送りました（サイト構造の変更の可能性）。')
-        return
-
-    df = merge_players(df_old, df_new)
-    n_toda = df['投'].notna().sum()
-    n_velo = df['直球_平均球速'].notna().sum()
-    st.caption(f'マスタ {len(df)} 人（投打あり {n_toda} 人 / ストレート球速あり {n_velo} 人）')
-    ok, msg = save_players_csv_to_github(gh_cfg['token'], gh_cfg['repo_name'], df, gh_cfg['branch'])
-    if ok:
-        st.success(f'✅ 選手マスタを保存しました（{msg}）')
-    else:
-        st.error(f'❌ 保存に失敗しました: {msg}')
-
-
-# ============================================================
-# 設定ページ: データ取得・更新
-# ============================================================
-def page_settings(gh_cfg):
-    st.title('⚙️ 設定')
-    st.caption('試合データの取得・更新を行います。')
-    st.divider()
-
-    if not gh_cfg:
-        st.warning(
-            'GitHub の認証情報が設定されていません。\n\n'
-            '**Settings > Secrets** に以下を追加してください：\n\n'
-            '```toml\n[github]\ntoken     = "ghp_..."\n'
-            'repo_name = "your-name/repo"\nbranch    = "main"\n```'
-        )
-        return
-
-    st.subheader('📥 試合データ取得・更新')
-    st.caption('スポナビの日程ページに載っている試合ID を集め、まだ取得していない試合を取得します。'
-               '雨天中止の振替試合は試合ID が離れた番号になるので、ID の連番だと取りこぼします（2026年は47試合）。')
-
-    # 既定の期間: 取得済みの最後の試合日（data/games.csv）から今日まで
-    last_date = pd.Timestamp('2026-03-27').date()
-    if os.path.exists(GAMES_CSV):
-        try:
-            _g = pd.read_csv(GAMES_CSV, encoding='utf-8-sig', dtype=str)
-            if len(_g):
-                last_date = pd.to_datetime(_g['日付']).max().date()
-        except Exception:
-            pass
-    today = pd.Timestamp.now(tz='Asia/Tokyo').date()
-
-    mode = st.radio('取得方法', ['日程から（推奨）', '試合ID の連番（以前の方法）'], horizontal=True, key='fetch_mode')
-    col1, col2 = st.columns(2)
-    with col1:
-        if mode.startswith('日程'):
-            period = st.date_input('期間（試合日）', value=(last_date, max(today, last_date)), key='fetch_period')
-            d_from, d_to = (period if isinstance(period, (tuple, list)) and len(period) == 2 else (period, period))
-        else:
-            count = st.number_input('取得件数（ID 連番）', min_value=1, max_value=900, value=200)
-    with col2:
-        sleep_sec = st.slider('リクエスト間隔（秒）', 1.0, 5.0, 2.0, 0.5)
-
-    if st.button('▶ 取得開始', type='primary'):
-
-        with st.spinner('GitHub の既存データを確認中...'):
-            complete_ids, incomplete_ids, latest_id = get_existing_game_ids(
-                gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch']
-            )
-
-        if mode.startswith('日程'):
-            dates = [d.strftime('%Y-%m-%d') for d in pd.date_range(d_from, d_to)]
-            sched_bar = st.progress(0, text='日程ページを確認中...')
-
-            def _on_sched(i, n, d, n_ids):
-                sched_bar.progress(i / n, text=f'日程 [{i}/{n}] {d}（試合ID {n_ids} 件）')
-            found = collect_game_ids(dates, sleep_sec=sleep_sec, on_progress=_on_sched)
-            targets = [g for g in found if g not in complete_ids and g not in incomplete_ids]
-            st.info(f'既存: 完全 **{len(complete_ids)}** 件 / 不完全 **{len(incomplete_ids)}** 件  \n'
-                    f'日程ページの試合ID **{len(found)}** 件のうち、未取得 **{len(targets)}** 件を取得します'
-                    + (f'  /  不完全データ **{len(incomplete_ids)}** 件を再取得' if incomplete_ids else ''))
-        else:
-            scrape_start = latest_id + 1 if latest_id is not None else START_ID
-            targets = list(range(scrape_start, scrape_start + count))
-            st.info(
-                f'既存: 完全 **{len(complete_ids)}** 件 / 不完全 **{len(incomplete_ids)}** 件  \n'
-                f'新規取得開始ID: **{scrape_start}** 〜 **{scrape_start + count - 1}**'
-                + (f'  /  不完全データ **{len(incomplete_ids)}** 件を再取得' if incomplete_ids else '')
-            )
-
-        progress_bar  = st.progress(0, text='準備中...')
-        status_area   = st.empty()
-        log_container = st.container()
-        collected: list[dict] = []
-        fetched: list[dict] = []      # 試合日を games.csv に記録するため
-        ok, skip, err = 0, 0, 0
-
-        def _collect(result):
-            gid, card = result['game_id'], result['card']
-            collected.append({'filename': f"{gid}_{card}_details.csv", 'df': result['df_details']})
-            if result['df_score'] is not None:
-                collected.append({'filename': f"{gid}_{card}_score.csv", 'df': result['df_score']})
-            fetched.append(result)
-
-        # 不完全データの再取得
-        for gid in sorted(incomplete_ids):
-            for result in scrape_games(gid, 1, sleep_sec=sleep_sec):
-                card = result['card'] or '---'
-                if result['status'] == 'ok':
-                    _collect(result)
-                    ok += 1
-                    with log_container:
-                        st.text(f'🔄 {gid}  {card}  不完全データを再取得')
-                else:
-                    err += 1
-                    with log_container:
-                        st.text(f'⚠️ {gid}  {card}  {result["message"]}')
-
-        # 新規の試合
-        n_t = max(len(targets), 1)
-        for i, result in enumerate(scrape_games(0, 0, sleep_sec=sleep_sec, game_ids=targets)):
-            gid  = result['game_id']
-            card = result['card'] or '---'
-            if result['status'] == 'ok':
-                _collect(result)
-                ok += 1
-                icon = '✅'
-            elif result['status'] in ('no_game', 'no_events'):
-                skip += 1     # 中止・未開催の試合
-                icon = '⬜'
-            else:
-                err += 1
-                icon = '⚠️'
-            progress_bar.progress((i + 1) / n_t, text=f'[{i+1}/{len(targets)}] {gid} {card}')
-            with log_container:
-                st.text(f'{icon} {gid}  {result.get("date") or ""}  {card}  {result["message"]}')
-
-        status_area.success(
-            f'スクレイプ完了 — 取得: {ok} 件 / スキップ（中止・未開催）: {skip} 件 / エラー: {err} 件'
-        )
-
-        if not collected:
-            st.info('新規・更新対象のデータがありませんでした。')
-            return
-
-        st.subheader('GitHub へ保存中...')
-        commit_bar = st.progress(0, text='コミット準備中...')
-        commit_log = st.container()
-
-        def on_progress(i, total, fname, success, msg):
-            commit_bar.progress(i / total, text=f'[{i}/{total}] {fname}')
-            with commit_log:
-                st.text(f'{"✅" if success else "❌"} {msg}')
-
-        ok_cnt, fail_cnt = commit_game_files(
-            token=gh_cfg['token'], repo_name=gh_cfg['repo_name'],
-            files=collected, branch=gh_cfg['branch'], on_progress=on_progress,
-        )
-
-        if fail_cnt == 0:
-            st.success(f'✅ {ok_cnt} ファイルを GitHub にコミットしました。')
-        else:
-            st.warning(f'{ok_cnt} 件成功 / {fail_cnt} 件失敗')
-
-        # 試合日（data/games.csv）も更新する
-        df_games_old = load_games_csv_from_github(gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-        if df_games_old is None and os.path.exists(GAMES_CSV):
-            df_games_old = pd.read_csv(GAMES_CSV, encoding='utf-8-sig', dtype=str)
-        ok_g, msg_g = save_games_csv_to_github(gh_cfg['token'], gh_cfg['repo_name'],
-                                               update_games_table(df_games_old, fetched), gh_cfg['branch'])
-        (st.success if ok_g else st.warning)(f'試合日（games.csv）: {msg_g}')
-
-        st.info('データキャッシュをクリアして再計算します...')
-        reload_model()
-
-    st.divider()
-    section_legacy_refetch(gh_cfg)
-
-    st.divider()
-    section_player_master(gh_cfg)
-
-    st.divider()
-    st.subheader('📁 データソース')
-    st.markdown(
-        '- 打席イベント: GitHub `data/gamedata/*_details.csv`（RE24 はレギュラーシーズンのみ。オールスター・ポストシーズンは除く）\n'
-        '- 状況別打者成績: `data/all_batters_situational.csv`\n'
-        '- 投手成績: `data/all_pitchers.csv`\n'
-        '- 選手マスタ（投打・球速）: `data/players.csv`\n'
-        '- 試合日: `data/games.csv`（振替試合を日付の順に並べるのに使う）\n'
-        '- 過去3年成績: `data/2023~2025打撃データ/stats_YYYY.csv`'
-    )
-
-    st.divider()
-    st.subheader('🔁 打者・投手の成績をまとめて更新')
-    st.caption(
-        '打者の対戦成績と投手成績を続けて取得し、GitHub に保存します。'
-        '合わせて十数分かかることがあります。片方が失敗してももう片方は続けます。'
-        '取得データに問題（列の欠損、選手数の大幅な減少など）があると、既存データを壊さないよう保存を見送ります。'
-    )
-    bulk_sleep = st.slider('リクエスト間隔（秒）', 1.0, 5.0, 1.5, 0.5, key='bulk_sleep')
-    st.checkbox('検証で問題が出ても保存する（通常はオフ。個別の更新ボタンにも効きます）', key='force_save')
-
-    if st.button('🔁 打者・投手をまとめて更新', type='primary', key='bulk_update'):
-        results = []
-        st.markdown('#### ① 打者')
-        results.append(('打者',) + _update_batters(gh_cfg, bulk_sleep))
-        st.markdown('#### ② 投手')
-        results.append(('投手',) + _update_pitchers(gh_cfg, bulk_sleep))
-
-        st.markdown('#### 結果')
-        for name, ok, msg in results:
-            if ok:
-                st.success(f'✅ {name}: {msg}')
-            else:
-                st.error(f'❌ {name}: {msg}')
-        if any(ok for _, ok, _ in results):
-            load_model.clear()
-            load_season_batting.clear()
-            load_pitchers.clear()
-            st.info('キャッシュをクリアしました。メイン・選手成績ページを開くと、最新のデータで再計算されます。')
-
-    st.divider()
-    st.subheader('👤 対戦成績データ（対戦相手別・球場別打率）の更新')
-    st.caption(
-        'nf3.sakura.ne.jp から全12球団・全選手の対戦相手別・球場別成績を再取得し、'
-        'GitHub の `data/all_batters_situational.csv` を更新します。選手数が多いため数分かかります。'
-    )
-    batter_sleep = st.slider('リクエスト間隔（秒）', 1.0, 5.0, 1.5, 0.5, key='batter_sleep')
-
-    if st.button('🔄 対戦成績データを更新', type='secondary'):
-        ok, msg = _update_batters(gh_cfg, batter_sleep)
-        if ok:
-            st.success(f'✅ {msg}')
-            load_model.clear()
-            load_season_batting.clear()
-            st.info('キャッシュをクリアしました。メイン・選手成績ページを開くと、最新のデータで再計算されます。')
-        else:
-            st.error(f'❌ {msg}')
-
-    st.divider()
-    st.subheader('⚾ 投手成績データの更新')
-    st.caption(
-        'nf3.sakura.ne.jp から全12球団・全投手の通算・対戦相手別・球場別成績を再取得し、'
-        'GitHub の `data/all_pitchers.csv` を更新します。投手数が多いため数分かかります。'
-    )
-    pitcher_sleep = st.slider('リクエスト間隔（秒）', 1.0, 5.0, 1.5, 0.5, key='pitcher_sleep')
-
-    if st.button('🔄 投手成績データを更新', type='secondary'):
-        ok, msg = _update_pitchers(gh_cfg, pitcher_sleep)
-        if ok:
-            st.success(f'✅ {msg}')
-            load_pitchers.clear()
-        else:
-            st.error(f'❌ {msg}')
-
-
-# ============================================================
-# メイン
 # ============================================================
 # 試合シミュレーションページ（game_sim.py）
 # ============================================================
@@ -1750,8 +1192,8 @@ def main():
         st.markdown('## ⚾ NPB 得点期待値')
         st.divider()
 
-        page_options = ['🔮 メイン（予測）', '🎮 試合シミュレーション', '📈 条件別 wOBA', '👥 選手成績',
-                        '⚙️ 設定（データ更新）']
+        # データの更新は手元のスクリプト（scraper.py など）で行う（2026-12-03 に設定ページを削除）
+        page_options = ['🔮 メイン（予測）', '🎮 試合シミュレーション', '📈 条件別 wOBA', '👥 選手成績']
         try:
             default_idx = page_options.index(st.session_state['current_page'])
         except ValueError:
@@ -1772,34 +1214,30 @@ def main():
 
     current = st.session_state['current_page']
 
-    if current in ('🔮 メイン（予測）', '🎮 試合シミュレーション', '📈 条件別 wOBA', '👥 選手成績'):
-        if gh_cfg:
-            src = (gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
-        else:
-            # トークン未設定 → PC 内の data/ フォルダから読む（閲覧のみ。データ更新は不可）
-            src = (None, None, None)
-            st.sidebar.info('ローカルデータで表示中（GitHub トークン未設定）')
-        (re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_team_runs,
-         df_team_batting_stats, df_situational_stats, type_model) = load_model(*src, code_version=CODE_VERSION)
-        df_pitchers = load_pitchers(*src, code_version=CODE_VERSION)
-        df_season   = load_season_batting(*src, code_version=CODE_VERSION)
+    if gh_cfg:
+        src = (gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
+    else:
+        # トークン未設定 → PC 内の data/ フォルダから読む
+        src = (None, None, None)
+        st.sidebar.info('ローカルデータで表示中（GitHub トークン未設定）')
+    (re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_team_runs,
+     df_team_batting_stats, df_situational_stats, type_model) = load_model(*src, code_version=CODE_VERSION)
+    df_pitchers = load_pitchers(*src, code_version=CODE_VERSION)
+    df_season   = load_season_batting(*src, code_version=CODE_VERSION)
 
-        if current == '🎮 試合シミュレーション':
-            page_simulation(type_model)
-        elif current == '📈 条件別 wOBA':
-            page_woba(type_model)
-        elif current == '🔮 メイン（予測）':
-            if n_games == 0:
-                st.info('試合データがありません。サイドバーから「⚙️ 設定」を選択して取得してください。')
-                st.stop()
-            page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_team_runs,
-                      df_team_batting_stats, df_situational_stats, df_pitchers, df_season, type_model)
-        else:
-            # 選手成績ページは、試合データ（PBP）が未取得でも打者・投手の成績を閲覧できる
-            page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_season)
-
-    elif current == '⚙️ 設定（データ更新）':
-        page_settings(gh_cfg)
+    if current == '🎮 試合シミュレーション':
+        page_simulation(type_model)
+    elif current == '📈 条件別 wOBA':
+        page_woba(type_model)
+    elif current == '🔮 メイン（予測）':
+        if n_games == 0:
+            st.info('試合データがありません。手元で `python scraper.py` を実行して取得してください（README 参照）。')
+            st.stop()
+        page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_team_runs,
+                  df_team_batting_stats, df_situational_stats, df_pitchers, df_season, type_model)
+    else:
+        # 選手成績ページは、試合データ（PBP）が未取得でも打者・投手の成績を閲覧できる
+        page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_season)
 
 
 if __name__ == '__main__':

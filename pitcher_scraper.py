@@ -24,6 +24,11 @@ lxml の有無・pandas のバージョン・入れ子のレイアウト用テ�
     被打者 ≒ 3 × 投球回 + 被安 + 四球 + 死球 で推定する（'被打者_推定' = True）。
   ・個別ページの表のレイアウトは実サイトで未確認。表が見つからない投手は
     df.attrs['failed_players'] に入れてスキップし、理由を df.attrs['errors'] に残す。
+
+ローカル実行（data/all_pitchers.csv を更新する。2026-12-03 にアプリの設定ページを削除したため）:
+    python pitcher_scraper.py                … 取得 → チェック → 問題がなければ保存
+    python pitcher_scraper.py --force        … チェックで問題が出ても保存する
+    python pitcher_scraper.py --sleep 2.0    … リクエスト間隔（秒）
 """
 import re
 import time
@@ -455,3 +460,52 @@ def scrape_all_pitchers(
     df.attrs['failed_players'] = failed_players
     df.attrs['errors'] = errors
     return df
+
+
+# ============================================================
+# 保存前のチェック（以前のアプリの設定ページと同じ基準）
+# ============================================================
+def check_pitcher_df(df_new: pd.DataFrame, df_old: pd.DataFrame | None = None,
+                     shrink_limit: float = 0.8) -> list[str]:
+    """取得データの問題点を返す（空なら問題なし）"""
+    problems = []
+    for t in df_new.attrs.get('failed_teams', []):
+        problems.append(f'取得できなかった球団: {t}')
+    if df_new.empty or not {'選手名_key', 'TM'}.issubset(df_new.columns):
+        problems.append('データを取得できませんでした')
+        return problems
+    keys_new = df_new[['選手名_key', 'TM']].drop_duplicates().shape[0]
+    n_failed = len(df_new.attrs.get('failed_players', []))
+    if keys_new and n_failed / keys_new > 0.3:
+        problems.append(f'個別ページを取得できなかった投手が多い（{n_failed}/{keys_new} 人）')
+    if df_old is not None and {'選手名_key', 'TM'}.issubset(df_old.columns):
+        keys_old = df_old[['選手名_key', 'TM']].drop_duplicates().shape[0]
+        if keys_old and keys_new < keys_old * shrink_limit:
+            problems.append(f'投手数が既存データ（{keys_old} 人）より大きく減っています（{keys_new} 人）')
+    return problems
+
+
+if __name__ == '__main__':
+    import argparse
+    import os
+
+    ap = argparse.ArgumentParser(description='nf3 から投手の成績（通算・対戦相手別・球場別）を取得する')
+    ap.add_argument('--sleep', type=float, default=1.5, help='リクエスト間隔（秒）')
+    ap.add_argument('--force', action='store_true', help='チェックで問題が出ても保存する')
+    args = ap.parse_args()
+
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'all_pitchers.csv')
+
+    def _p(ti, nt, team, pi, npl, name):
+        print(f'[{ti + 1}/{nt} {team}] {pi + 1}/{npl} {name}')
+
+    df = scrape_all_pitchers(sleep_sec=args.sleep, on_progress=_p)
+    df_old = pd.read_csv(out_path, encoding='utf-8-sig') if os.path.exists(out_path) else None
+    problems = check_pitcher_df(df, df_old)
+    print(f'取得: {df[["選手名_key", "TM"]].drop_duplicates().shape[0] if len(df) else 0} 投手 / {len(df):,} 行')
+    for msg in problems:
+        print('⚠', msg)
+    if problems and not args.force:
+        raise SystemExit('問題があるため保存しませんでした（--force で保存）')
+    df.to_csv(out_path, index=False, encoding='utf-8-sig', lineterminator='\n')   # 改行は LF
+    print('保存:', out_path)

@@ -374,7 +374,8 @@ def scrape_games(
 
 
 # ============================================================
-# ローカル実行: 既存の data/gamedata を新形式で取り直す
+# ローカル実行（データの更新はここで行う。2026-12-03 にアプリの設定ページを削除）
+#   python scraper.py --dates 2026-03-27:2026-10-08   … 期間の日程ページに載っている未取得の試合を取得（推奨）
 #   python scraper.py --refetch            … 投手ID列のないファイルだけ再取得
 #   python scraper.py --refetch --all      … 全ファイルを再取得
 #   python scraper.py --ids 2021039474-2021039495   … 指定した試合IDを取得（ポストシーズンなど）
@@ -461,19 +462,33 @@ def update_games_csv(path: str, results: list[dict]) -> None:
 
 if __name__ == '__main__':
     import argparse
+    import glob
     import os
 
     ap = argparse.ArgumentParser(description='スポナビ一球速報の取得')
+    ap.add_argument('--dates', type=str, default=None,
+                    help='この期間の日程ページに載っている未取得の試合を取得（例: 2026-03-27:2026-10-08。推奨）')
     ap.add_argument('--refetch', action='store_true', help='data/gamedata の既存試合を新形式で再取得')
     ap.add_argument('--all', action='store_true', help='投手ID列があるファイルも含めて全て再取得')
     ap.add_argument('--ids', type=str, default=None,
                     help='取得する試合ID（例: 2021039474-2021039495,2021039499）')
-    ap.add_argument('--sleep', type=float, default=2.0, help='リクエスト間隔（秒）')
+    ap.add_argument('--sleep', type=float, default=2.0, help='リクエスト間隔（秒）。短くしすぎると1時間ほどアクセスを断られる')
     args = ap.parse_args()
 
+    base = os.path.dirname(os.path.abspath(__file__))
+    data_dir = os.path.join(base, 'data', 'gamedata')
+    if args.dates:
+        d_from, _, d_to = args.dates.partition(':')
+        dates = [d.strftime('%Y-%m-%d') for d in pd.date_range(d_from, d_to or d_from)]
+        found = collect_game_ids(dates, sleep_sec=args.sleep,
+                                 on_progress=lambda i, n, d, k: print(f'日程 [{i}/{n}] {d}（試合ID {k} 件）'))
+        have = {int(os.path.basename(f).split('_', 1)[0]) for f in glob.glob(os.path.join(data_dir, '*_details.csv'))}
+        targets = [g for g in found if g not in have]
+        print(f'日程ページの試合ID {len(found)} 件のうち、未取得 {len(targets)} 件を取得します（中止の試合はスキップ）')
+        _fetch_and_save(data_dir, targets, args.sleep)
+        sys.exit(0)
     if not (args.refetch or args.ids):
         ap.print_help()
         sys.exit(0)
-    base = os.path.dirname(os.path.abspath(__file__))
-    _refetch_local(os.path.join(base, 'data', 'gamedata'), args.all, args.sleep,
+    _refetch_local(data_dir, args.all, args.sleep,
                    ids=_parse_ids(args.ids) if args.ids else None)
