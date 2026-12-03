@@ -1026,9 +1026,13 @@ def page_simulation(type_model):
     sim = type_model['sim']
     st.caption('スタメンと先発投手を入れると、1打席ずつの結果を確率で引いて試合を何度も繰り返し、勝率と予想スコアを出します。'
                '打者・投手の今季の成績（三振・四死球・単打・長打・本塁打の割合）、打者タイプ × 投手タイプの相性、'
-               '調子を使います。先発は今季の先発での対戦打者数で降板し、その後はチームの救援陣が投げます。')
+               '調子を使います。先発は今季の先発での対戦打者数で降板し、その後は救援陣が投げます'
+               '（7回以降・点差3点以内は、今季その場面で投げた勝ちパターン中心の救援陣）。')
 
     auto_form = st.toggle('調子を直近の成績から自動で設定する（オフ = 全員「普通」）', value=False, key='sim_auto_form')
+    bp_mode = st.radio('救援の起用', ['シーズンの起用', '短期決戦（ポストシーズン）'], horizontal=True, key='sim_bullpen',
+                       help='シーズンの起用: 7回以降・点差3点以内は今季その場面で投げた救援（勝ちパターン中心）、'
+                            'それ以外の場面はそれ以外で投げた救援。短期決戦: いつも接戦の終盤の救援陣')
     use_ml = st.toggle('打席結果の確率を機械学習で出す（オフ = log5）', value=False, key='sim_use_ml',
                        help='機械学習では、アウト・走者・ホーム/ビジターによっても確率が変わります。'
                             '2026年のポストシーズンでは、試合の得点・勝敗の当たり具合は log5 の方が良かったので既定はオフ')
@@ -1044,7 +1048,9 @@ def page_simulation(type_model):
     if st.button('▶ シミュレーション開始', type='primary', key='sim_run'):
         with st.spinner(f'{n} 試合をシミュレーション中...'):
             mlm = load_ml_model(type_model, len(type_model['runs']), CODE_VERSION) if use_ml else None
-            st.session_state['sim_result'] = (game_sim.simulate_many(sim, away, home, n=n, seed=None, ml_model=mlm),
+            bullpen = 'short' if bp_mode.startswith('短期') else 'season'
+            st.session_state['sim_result'] = (game_sim.simulate_many(sim, away, home, n=n, seed=None, ml_model=mlm,
+                                                                     bullpen=bullpen),
                                               away, home)
 
     if 'sim_result' not in st.session_state:

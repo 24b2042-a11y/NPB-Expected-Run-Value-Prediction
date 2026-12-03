@@ -12,7 +12,11 @@ game_sim.py — スタメンと先発投手から1試合をシミュレーショ
        数えた経験分布から引く（併殺・進塁打・タッチアップ・盗塁などもまとめて入る）
        数が少ない組み合わせ（10回未満）は単純な進塁ルールで代用
   3. 投手交代: 先発は今季の先発登板の対戦打者数（その投手の登板からランダムに1つ）で降板し、
-       そのあとはチームの救援投手全体（今季の救援での対戦打者数で重み付け）が投げる
+       そのあとは救援陣が投げる（2026-12-03 に「接戦の終盤」と「それ以外」で救援陣を分けた）
+         接戦の終盤（7回以降・点差3点以内）: 今季その場面で投げた対戦打者数で重み付け（勝ちパターン・抑えが中心）
+         それ以外: 今季それ以外の場面で投げた対戦打者数で重み付け
+         短期決戦の起用（bullpen='short'）: 場面に関係なく、接戦の終盤の救援陣
+         （bullpen='top4' は接戦の終盤に多く投げた上位4人だけ。検証では得点は実際に近いが勝敗の当たりは悪い）
   4. 9回まで。9回裏以降はホームがリードした時点で終了（サヨナラ）。12回で同点なら引き分け
   ml_model（ml.build_ml_model）を渡すと、1打席の結果の確率を機械学習（勾配ブースティング）で出す。
   その場合はアウト・走者によって確率が変わるので、打者ごとに 24 場面の確率を前もって計算しておく（2026-12-03）
@@ -42,6 +46,9 @@ BASES_LABEL = {0: '走者なし', 1: '一塁', 2: '二塁', 4: '三塁', 3: '一
 C_RATE = 100      # 打者・投手の結果の割合をリーグ平均へ寄せる強さ（打席数）
 K_TYPE = 50       # 相性の倍率を 1 へ寄せる強さ（期待件数）
 MIN_TRANS = 10    # 経験分布を使う最低件数
+CLOSE_INNING = 7  # 「接戦の終盤」= この回以降で
+CLOSE_DIFF = 3    #               点差がこの点数以内
+TOP_RELIEVERS = 4  # 短期決戦の起用で使う救援投手の数（接戦の終盤に多く投げた順）
 EXTRA_INNINGS = 12
 DEFAULT_SP_BF = 24   # 先発の記録がない投手の対戦打者数（2026年の先発の中央値）
 
@@ -135,6 +142,18 @@ def build_sim_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, type
     sp_bf = {pid: g.to_numpy() for pid, g in bf.groupby(level=0)}
     rel = d[~d['先発']].groupby(['守備球団', '投手ID']).size()
     bullpen = {team: g.droplevel(0).to_dict() for team, g in rel.groupby(level=0)}
+    # 接戦の終盤（7回以降・点差3点以内）とそれ以外の救援陣。その打席の前の点差で分ける
+    is_away = d['side'] == 'away'
+    play = d['runs_play'].fillna(0)
+    away_before = (play.where(is_away, 0)).groupby(d['game_id']).cumsum() - play.where(is_away, 0)
+    home_before = (play.where(~is_away, 0)).groupby(d['game_id']).cumsum() - play.where(~is_away, 0)
+    inn = d['イニング'].map(lambda x: int(str(x).split('回')[0]) if str(x)[:1].isdigit() else 0)
+    close = (inn >= CLOSE_INNING) & ((away_before - home_before).abs() <= CLOSE_DIFF)
+    relief = d[~d['先発']]
+    bullpen_close = {team: g.droplevel(0).to_dict()
+                     for team, g in relief[close[~d['先発']]].groupby(['守備球団', '投手ID']).size().groupby(level=0)}
+    bullpen_other = {team: g.droplevel(0).to_dict()
+                     for team, g in relief[~close[~d['先発']]].groupby(['守備球団', '投手ID']).size().groupby(level=0)}
     starters = d[d['先発']].groupby(['守備球団', '投手ID']).size()
     team_starters = {team: g.droplevel(0).sort_values(ascending=False).to_dict()
                      for team, g in starters.groupby(level=0)}
@@ -162,6 +181,7 @@ def build_sim_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, type
     }
     return {'lookup': lookup, 'league': league, 'bat_rates': bat_rates, 'bat_n': bat_n, 'pit_rates': pit_rates, 'pit_n': pit_n,
             'type_mult': type_mult, 'trans': trans, 'sp_bf': sp_bf, 'bullpen': bullpen,
+            'bullpen_close': bullpen_close, 'bullpen_other': bullpen_other,
             'team_starters': team_starters, 'names': names, 'hands': hands, 'type_model': type_model,
             'pbp': d[['game_id', '順', 'イニング', 'side', '打順', '打者ID', '投手ID', '先発', '打者球団', '守備球団']]}
 
@@ -201,9 +221,21 @@ def pa_probs(sim: dict, batter_id, pitcher_id, batter_form: str = '普通', pitc
     return prob
 
 
-def bullpen_probs(sim: dict, team: str, batter_id, batter_form: str = '普通') -> np.ndarray:
-    """チームの救援投手全体と対戦するときの確率（救援での対戦打者数で重み付け）"""
-    bp = sim['bullpen'].get(team, {})
+def bullpen_weights(sim: dict, team: str, kind: str = 'all') -> dict:
+    """
+    救援陣の重み {投手ID: 対戦打者数}。kind: 'close'（接戦の終盤）/ 'other'（それ以外）/ 'all'（全部）/
+    'top'（接戦の終盤に多く投げた上位 TOP_RELIEVERS 人だけ。短期決戦の起用）
+    """
+    if kind == 'top':
+        w = bullpen_weights(sim, team, 'close')
+        return dict(sorted(w.items(), key=lambda x: -x[1])[:TOP_RELIEVERS])
+    key = {'close': 'bullpen_close', 'other': 'bullpen_other'}.get(kind, 'bullpen')
+    return sim.get(key, {}).get(team) or sim['bullpen'].get(team, {})
+
+
+def bullpen_probs(sim: dict, team: str, batter_id, batter_form: str = '普通', kind: str = 'all') -> np.ndarray:
+    """チームの救援陣と対戦するときの確率（kind の場面での対戦打者数で重み付け）"""
+    bp = bullpen_weights(sim, team, kind)
     if not bp:
         return pa_probs(sim, batter_id, None, batter_form)
     tot = sum(bp.values())
@@ -247,13 +279,16 @@ def _advance(sim: dict, rng, outs: int, bases: int, ev: str) -> tuple[int, int, 
 # ============================================================
 # 試合のシミュレーション
 # ============================================================
-def prepare_game(sim: dict, away: dict, home: dict, ml_model: dict | None = None) -> dict:
+def prepare_game(sim: dict, away: dict, home: dict, ml_model: dict | None = None, bullpen: str = 'season') -> dict:
     """
     away / home: {'team': 短縮名, 'lineup': [打者ID × 9], 'sp': 先発投手ID,
                   'batter_forms': [調子 × 9]（省略可）, 'sp_form': 調子（省略可）}
     相手の先発・救援と対戦するときの確率を前もって計算しておく。
     ml_model があれば機械学習の確率（打者 × 24 場面 × 7結果）、なければ log5 の確率（打者 × 7結果）
+    bullpen: 'season'（接戦の終盤とそれ以外で救援陣を分ける）/ 'short'（短期決戦: いつも接戦の終盤の救援陣）/
+             'top4'（いつも接戦の終盤に多く投げた上位4人）
     """
+    kinds = ('close', 'close') if bullpen == 'short' else ('top', 'top') if bullpen == 'top4' else ('close', 'other')
     g = {}
     for side, me, opp in (('away', away, home), ('home', home, away)):
         forms = me.get('batter_forms') or ['普通'] * 9
@@ -262,19 +297,20 @@ def prepare_game(sim: dict, away: dict, home: dict, ml_model: dict | None = None
             import ml
             hands = {'bats': sim['hands']['打'].dropna().to_dict(), 'arm': sim['hands']['投'].dropna().to_dict()}
             cols = [ml.EVENT_LABEL[e] for e in EVENTS]
-            bp = sim['bullpen'].get(opp['team']) or {normalize_player_id(opp['sp']): 1.0}
+            bps = [bullpen_weights(sim, opp['team'], k) or {normalize_player_id(opp['sp']): 1.0} for k in kinds]
 
             def _p(b, weights, bf, pf):
                 return ml.predict_24(ml_model, b, weights, side == 'home', hands, bf, pf)[cols].to_numpy()
             vs_sp = np.array([_p(b, {normalize_player_id(opp['sp']): 1.0}, f, sp_form)
                               for b, f in zip(me['lineup'], forms)])
-            vs_bp = np.array([_p(b, bp, f, '普通') for b, f in zip(me['lineup'], forms)])
+            vs_bp = [np.array([_p(b, bp, f, '普通') for b, f in zip(me['lineup'], forms)]) for bp in bps]
         else:
             vs_sp = np.array([pa_probs(sim, b, opp['sp'], f, sp_form) for b, f in zip(me['lineup'], forms)])
-            vs_bp = np.array([bullpen_probs(sim, opp['team'], b, f) for b, f in zip(me['lineup'], forms)])
+            vs_bp = [np.array([bullpen_probs(sim, opp['team'], b, f, k) for b, f in zip(me['lineup'], forms)])
+                     for k in kinds]
         g[side] = {
             'lineup': [normalize_player_id(x) for x in me['lineup']],
-            'vs_sp': vs_sp, 'vs_bp': vs_bp,
+            'vs_sp': vs_sp, 'vs_bp_close': vs_bp[0], 'vs_bp_other': vs_bp[1],
             'opp_sp': normalize_player_id(opp['sp']),
             'team': me['team'],
         }
@@ -309,7 +345,9 @@ def simulate_game(sim: dict, game: dict, rng, record: bool = False) -> dict:
             while outs < 3:
                 i = order[side] % 9
                 use_sp = faced[side] < limit[side]
-                prob = gs['vs_sp'][i] if use_sp else gs['vs_bp'][i]
+                close = inning >= CLOSE_INNING and abs(score['away'] - score['home']) <= CLOSE_DIFF
+                prob = (gs['vs_sp'][i] if use_sp else
+                        gs['vs_bp_close'][i] if close else gs['vs_bp_other'][i])
                 if prob.ndim == 2:   # 機械学習: 24 場面ごとの確率
                     prob = prob[outs * 8 + IDX_OF_BASES[bases]]
                 ev = EVENTS[int(np.searchsorted(np.cumsum(prob), rng.random() * prob.sum(), side='right'))
@@ -318,7 +356,8 @@ def simulate_game(sim: dict, game: dict, rng, record: bool = False) -> dict:
                 if record:
                     log.append({'回': inning, '表裏': '表' if side == 'away' else '裏', '打順': i + 1,
                                 '打者': sim['names'].get(gs['lineup'][i], gs['lineup'][i]),
-                                '投手': sim['names'].get(gs['opp_sp'], '先発') if use_sp else '救援陣',
+                                '投手': (sim['names'].get(gs['opp_sp'], '先発') if use_sp
+                                         else '救援（接戦の終盤）' if close else '救援'),
                                 'アウト': outs, '走者': BASES_LABEL.get(bases, ''), '結果': EVENT_LABEL[ev],
                                 '得点': r, 'スコア': None})
                 runs += r
@@ -344,10 +383,10 @@ def simulate_game(sim: dict, game: dict, rng, record: bool = False) -> dict:
 
 
 def simulate_many(sim: dict, away: dict, home: dict, n: int = 1000, seed: int | None = 0,
-                  ml_model: dict | None = None) -> dict:
+                  ml_model: dict | None = None, bullpen: str = 'season') -> dict:
     """n 試合をシミュレーションして集計する。1試合分の経過（最初の試合）も返す。ml_model で機械学習の確率を使う"""
     rng = np.random.default_rng(seed)
-    game = prepare_game(sim, away, home, ml_model)
+    game = prepare_game(sim, away, home, ml_model, bullpen)
     results = [simulate_game(sim, game, rng, record=(i == 0)) for i in range(n)]
     df = pd.DataFrame([{k: r[k] for k in ('away', 'home', 'winner', 'innings')} for r in results])
     inn = {}

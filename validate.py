@@ -408,7 +408,8 @@ def run(split: str = 'postseason', test_frac: float = 0.2, woba_source: str = 'p
     return out
 
 
-def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, use_ml: bool = False) -> pd.DataFrame:
+def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, use_ml: bool = False,
+                        bullpen: str = 'season') -> pd.DataFrame:
     """
     試合シミュレーション（game_sim.py）の検証。
       モデル（打者・投手の割合、相性、進塁の分布）はレギュラーシーズンで作り、
@@ -447,7 +448,7 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, 
         for g in ids:
             setup = game_sim.game_setup(runs[runs['game_id'] == g])
             r = game_sim.simulate_many(sim, setup['away'], setup['home'], n=n_sims, seed=int(g) % 100000,
-                                       ml_model=mlm)
+                                       ml_model=mlm, bullpen=bullpen if label == 'ポストシーズン' else 'season')
             f = finals.loc[g]
             actual = 1.0 if f['home'] > f['away'] else 0.0 if f['home'] < f['away'] else 0.5
             p_home = r['勝率']['home'] + 0.5 * r['勝率']['引き分け']
@@ -457,7 +458,7 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, 
                          'brier': (p_home - actual) ** 2, 'brier_基準': (home_rate - actual) ** 2})
     df = pd.DataFrame(rows)
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    df.to_csv(os.path.join(RESULTS_DIR, 'simulation_check' + ('_ml' if use_ml else '') + '.csv'),
+    df.to_csv(os.path.join(RESULTS_DIR, 'simulation_check' + ('_ml' if use_ml else '') + f'_{bullpen}.csv'),
               index=False, encoding='utf-8-sig')
     return df
 
@@ -560,13 +561,15 @@ if __name__ == '__main__':
     ap.add_argument('--top', type=int, default=8)
     ap.add_argument('--sim', action='store_true', help='試合シミュレーション（game_sim.py）を検証する')
     ap.add_argument('--n-sims', type=int, default=300)
+    ap.add_argument('--bullpen', choices=['season', 'short', 'top4'], default='season',
+                    help='--sim でポストシーズンの救援の起用: season（接戦の終盤だけ勝ちパターン）/ short（いつも勝ちパターン）')
     ap.add_argument('--ml', action='store_true', help='機械学習（ml.py）の打席結果の予測を検証する')
     args = ap.parse_args()
     if args.ml and not args.sim:
         print(validate_ml(args.split, args.test_frac, min(args.n_boot, 1000)).round(4).to_string(index=False))
         raise SystemExit(0)
     if args.sim:
-        df = validate_simulation(args.n_sims, use_ml=args.ml)
+        df = validate_simulation(args.n_sims, use_ml=args.ml, bullpen=args.bullpen)
         for lab, d in df.groupby('区分'):
             pred = (d['予測_away'] + d['予測_home']).mean()
             act = (d['実際_away'] + d['実際_home']).mean()
