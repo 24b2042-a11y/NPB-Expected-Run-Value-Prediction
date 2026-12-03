@@ -408,7 +408,7 @@ def run(split: str = 'postseason', test_frac: float = 0.2, woba_source: str = 'p
     return out
 
 
-def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0) -> pd.DataFrame:
+def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, use_ml: bool = False) -> pd.DataFrame:
     """
     試合シミュレーション（game_sim.py）の検証。
       モデル（打者・投手の割合、相性、進塁の分布）はレギュラーシーズンで作り、
@@ -429,6 +429,10 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0) 
                      dtype={'選手ID': str, '背番号': str})
     tm = core.build_type_model(reg, pl, re24)
     sim = game_sim.build_sim_model(reg, pl, tm)
+    mlm = None
+    if use_ml:   # 1打席の結果の確率を機械学習（ml.py）で出す
+        import ml
+        mlm = ml.build_ml_model(reg, pl, re24)
 
     finals = runs.groupby('game_id').apply(_final_score, include_groups=False)
     reg_finals = finals[~finals.index.astype(int).isin(POSTSEASON_IDS | ALLSTAR_IDS)]
@@ -442,7 +446,8 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0) 
                        ('レギュラーシーズン（学習内）', pick)):
         for g in ids:
             setup = game_sim.game_setup(runs[runs['game_id'] == g])
-            r = game_sim.simulate_many(sim, setup['away'], setup['home'], n=n_sims, seed=int(g) % 100000)
+            r = game_sim.simulate_many(sim, setup['away'], setup['home'], n=n_sims, seed=int(g) % 100000,
+                                       ml_model=mlm)
             f = finals.loc[g]
             actual = 1.0 if f['home'] > f['away'] else 0.0 if f['home'] < f['away'] else 0.5
             p_home = r['勝率']['home'] + 0.5 * r['勝率']['引き分け']
@@ -452,7 +457,8 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0) 
                          'brier': (p_home - actual) ** 2, 'brier_基準': (home_rate - actual) ** 2})
     df = pd.DataFrame(rows)
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    df.to_csv(os.path.join(RESULTS_DIR, 'simulation_check.csv'), index=False, encoding='utf-8-sig')
+    df.to_csv(os.path.join(RESULTS_DIR, 'simulation_check' + ('_ml' if use_ml else '') + '.csv'),
+              index=False, encoding='utf-8-sig')
     return df
 
 
@@ -476,6 +482,74 @@ def _print(out: dict, top: int) -> None:
         print(show[cols].to_string(index=False, float_format=lambda v: f'{v:.4f}'))
 
 
+def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int = 1000) -> pd.DataFrame:
+    """
+    機械学習（ml.py）の検証。学習データで ml.build_ml_model を作り、テストの打席で比べる。
+      log loss: 1打席の結果7種類の確率の当てはまり（小さいほど良い）。リーグ平均・log5・勾配ブースティング
+      ΔRE / runs_after: 確率から出した打席の得点価値（Σ 確率 × 平均 ΔRE(状況, 結果)）と、
+                        足し算の式（アプリの「補正後期待得点」。打者+投手+相性）を、RE24 だけと比べる（RMSE の差）
+    """
+    import ml
+    from sklearn.metrics import log_loss
+    dfs = load_details_local()
+    dates = load_game_dates()
+    runs = calc_runs_after(concat_details([d for d in dfs if int(d['game_id'].iloc[0]) not in ALLSTAR_IDS]))
+    runs['日付'] = runs['game_id'].astype(int).map(dates)
+    gid = runs['game_id'].astype(int)
+    train_ids, test_ids = split_games(sorted(gid.unique()), split, test_frac, dates)
+    train = runs[gid.isin(train_ids)]
+    re24, _ = build_re24(train)
+    runs = add_targets(runs, re24)
+    pl = pd.read_csv(os.path.join(BASE_DIR, 'data', 'players.csv'), encoding='utf-8-sig',
+                     dtype={'選手ID': str, '背番号': str})
+    tr_runs = runs[runs['game_id'].astype(int).isin(train_ids)]
+    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'])
+    te = ml.prepare_pa(runs[runs['game_id'].astype(int).isin(test_ids)], pl)
+    te['dRE'] = runs.loc[te.index, 'dRE']
+    te['RE'] = runs.loc[te.index, 'RE']
+    y = te['y'].to_numpy()
+    lg = m['lg']
+    rb, rp = m['rates']['b'][0], m['rates']['p'][0]
+    b = rb.reindex(te['打者ID']).to_numpy()
+    p = rp.reindex(te['投手ID']).to_numpy()
+    b[np.isnan(b).any(axis=1)] = lg
+    p[np.isnan(p).any(axis=1)] = lg
+    l5 = b * p / lg
+    probs = {'リーグ平均': np.tile(lg, (len(te), 1)), 'log5（以前のシミュレーション）': l5 / l5.sum(axis=1, keepdims=True),
+             '勾配ブースティング（機械学習）': ml.predict_proba_frame(m, te)}
+    val = m['value'][te['アウト'].astype(int).to_numpy(), te['ri'].to_numpy()]
+    tm = core.build_type_model(tr_runs, pl, re24)
+    tf = core.type_features(te, tm, pl)
+    app_dre = (tm['k'] * (tf['tm_打者'] + tf['tm_投手'] + tf['tm_相性'] - tm['lg'])).to_numpy()
+
+    dre, ra_res = te['dRE'].to_numpy(), (te['runs_after'] - te['RE']).to_numpy()
+    games = te['gid'].to_numpy()
+    groups = {g: np.where(games == g)[0] for g in np.unique(games)}
+    rng = np.random.default_rng(0)
+    boots = [np.concatenate([groups[g] for g in rng.choice(list(groups), len(groups))]) for _ in range(n_boot)]
+
+    def _diff(e2, e2b):
+        d = [np.sqrt(e2[s].mean()) - np.sqrt(e2b[s].mean()) for s in boots]
+        return np.sqrt(e2.mean()) - np.sqrt(e2b.mean()), np.percentile(d, 2.5), np.percentile(d, 97.5)
+
+    rows = []
+    preds = {k: (v * val).sum(axis=1) for k, v in probs.items()}
+    preds['足し算の式（アプリの補正後期待得点）'] = app_dre
+    for name, pred in preds.items():
+        d_dre = _diff((dre - pred) ** 2, dre ** 2)
+        d_ra = _diff((ra_res - pred) ** 2, ra_res ** 2)
+        rows.append({'モデル': name,
+                     'log loss': log_loss(y, probs[name], labels=range(7)) if name in probs else np.nan,
+                     'ΔRE RMSE差': d_dre[0], 'ΔRE 95%下限': d_dre[1], 'ΔRE 95%上限': d_dre[2],
+                     'runs_after RMSE差': d_ra[0], 'runs_after 95%下限': d_ra[1], 'runs_after 95%上限': d_ra[2]})
+    out = pd.DataFrame(rows)
+    print(f'学習 {m["n_pa"]:,} 打席 / テスト {len(te):,} 打席（{split}）  '
+          f'クラスター 打者 {m["cluster_b"]["k"]}・投手 {m["cluster_p"]["k"]}')
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    out.to_csv(os.path.join(RESULTS_DIR, f'ml_{split}.csv'), index=False, encoding='utf-8-sig')
+    return out
+
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description='得点期待値予測の検証')
     ap.add_argument('--split', choices=['postseason', 'season-tail'], default='postseason')
@@ -486,9 +560,13 @@ if __name__ == '__main__':
     ap.add_argument('--top', type=int, default=8)
     ap.add_argument('--sim', action='store_true', help='試合シミュレーション（game_sim.py）を検証する')
     ap.add_argument('--n-sims', type=int, default=300)
+    ap.add_argument('--ml', action='store_true', help='機械学習（ml.py）の打席結果の予測を検証する')
     args = ap.parse_args()
+    if args.ml and not args.sim:
+        print(validate_ml(args.split, args.test_frac, min(args.n_boot, 1000)).round(4).to_string(index=False))
+        raise SystemExit(0)
     if args.sim:
-        df = validate_simulation(args.n_sims)
+        df = validate_simulation(args.n_sims, use_ml=args.ml)
         for lab, d in df.groupby('区分'):
             pred = (d['予測_away'] + d['予測_home']).mean()
             act = (d['実際_away'] + d['実際_home']).mean()

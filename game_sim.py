@@ -14,6 +14,8 @@ game_sim.py — スタメンと先発投手から1試合をシミュレーショ
   3. 投手交代: 先発は今季の先発登板の対戦打者数（その投手の登板からランダムに1つ）で降板し、
        そのあとはチームの救援投手全体（今季の救援での対戦打者数で重み付け）が投げる
   4. 9回まで。9回裏以降はホームがリードした時点で終了（サヨナラ）。12回で同点なら引き分け
+  ml_model（ml.build_ml_model）を渡すと、1打席の結果の確率を機械学習（勾配ブースティング）で出す。
+  その場合はアウト・走者によって確率が変わるので、打者ごとに 24 場面の確率を前もって計算しておく（2026-12-03）
   既定のスタメンはそのチームの最後の試合（試合日の順）のもの。その試合で先発投手が打席に立っていた
   （DH なし）ときは、その打順に選んだ先発投手を入れる（アプリの _sim_team_inputs）
 
@@ -34,6 +36,7 @@ ON_BASE = np.array([e in ('BB', '1B', '2B', '3B', 'HR') for e in EVENTS])
 
 # 走者のビット表現: 1塁=1, 2塁=2, 3塁=4
 BASES_OF_RUNNER = {0: 0, 1: 1, 2: 2, 3: 4, 4: 3, 5: 5, 6: 6, 7: 7}   # core.RUNNER_MAP の番号 → ビット
+IDX_OF_BASES = {bits: idx for idx, bits in BASES_OF_RUNNER.items()}   # ビット → core.RUNNER_MAP の番号
 BASES_LABEL = {0: '走者なし', 1: '一塁', 2: '二塁', 4: '三塁', 3: '一二塁', 5: '一三塁', 6: '二三塁', 7: '満塁'}
 
 C_RATE = 100      # 打者・投手の結果の割合をリーグ平均へ寄せる強さ（打席数）
@@ -244,20 +247,34 @@ def _advance(sim: dict, rng, outs: int, bases: int, ev: str) -> tuple[int, int, 
 # ============================================================
 # 試合のシミュレーション
 # ============================================================
-def prepare_game(sim: dict, away: dict, home: dict) -> dict:
+def prepare_game(sim: dict, away: dict, home: dict, ml_model: dict | None = None) -> dict:
     """
     away / home: {'team': 短縮名, 'lineup': [打者ID × 9], 'sp': 先発投手ID,
                   'batter_forms': [調子 × 9]（省略可）, 'sp_form': 調子（省略可）}
-    相手の先発・救援と対戦するときの確率を前もって計算しておく
+    相手の先発・救援と対戦するときの確率を前もって計算しておく。
+    ml_model があれば機械学習の確率（打者 × 24 場面 × 7結果）、なければ log5 の確率（打者 × 7結果）
     """
     g = {}
     for side, me, opp in (('away', away, home), ('home', home, away)):
         forms = me.get('batter_forms') or ['普通'] * 9
+        sp_form = opp.get('sp_form', '普通')
+        if ml_model is not None:
+            import ml
+            hands = {'bats': sim['hands']['打'].dropna().to_dict(), 'arm': sim['hands']['投'].dropna().to_dict()}
+            cols = [ml.EVENT_LABEL[e] for e in EVENTS]
+            bp = sim['bullpen'].get(opp['team']) or {normalize_player_id(opp['sp']): 1.0}
+
+            def _p(b, weights, bf, pf):
+                return ml.predict_24(ml_model, b, weights, side == 'home', hands, bf, pf)[cols].to_numpy()
+            vs_sp = np.array([_p(b, {normalize_player_id(opp['sp']): 1.0}, f, sp_form)
+                              for b, f in zip(me['lineup'], forms)])
+            vs_bp = np.array([_p(b, bp, f, '普通') for b, f in zip(me['lineup'], forms)])
+        else:
+            vs_sp = np.array([pa_probs(sim, b, opp['sp'], f, sp_form) for b, f in zip(me['lineup'], forms)])
+            vs_bp = np.array([bullpen_probs(sim, opp['team'], b, f) for b, f in zip(me['lineup'], forms)])
         g[side] = {
             'lineup': [normalize_player_id(x) for x in me['lineup']],
-            'vs_sp': np.array([pa_probs(sim, b, opp['sp'], f, opp.get('sp_form', '普通'))
-                               for b, f in zip(me['lineup'], forms)]),
-            'vs_bp': np.array([bullpen_probs(sim, opp['team'], b, f) for b, f in zip(me['lineup'], forms)]),
+            'vs_sp': vs_sp, 'vs_bp': vs_bp,
             'opp_sp': normalize_player_id(opp['sp']),
             'team': me['team'],
         }
@@ -293,6 +310,8 @@ def simulate_game(sim: dict, game: dict, rng, record: bool = False) -> dict:
                 i = order[side] % 9
                 use_sp = faced[side] < limit[side]
                 prob = gs['vs_sp'][i] if use_sp else gs['vs_bp'][i]
+                if prob.ndim == 2:   # 機械学習: 24 場面ごとの確率
+                    prob = prob[outs * 8 + IDX_OF_BASES[bases]]
                 ev = EVENTS[int(np.searchsorted(np.cumsum(prob), rng.random() * prob.sum(), side='right'))
                             if prob.sum() > 0 else 1]
                 no, nb, r = _advance(sim, rng, outs, bases, ev)
@@ -324,10 +343,11 @@ def simulate_game(sim: dict, game: dict, rng, record: bool = False) -> dict:
     return out
 
 
-def simulate_many(sim: dict, away: dict, home: dict, n: int = 1000, seed: int | None = 0) -> dict:
-    """n 試合をシミュレーションして集計する。1試合分の経過（最初の試合）も返す"""
+def simulate_many(sim: dict, away: dict, home: dict, n: int = 1000, seed: int | None = 0,
+                  ml_model: dict | None = None) -> dict:
+    """n 試合をシミュレーションして集計する。1試合分の経過（最初の試合）も返す。ml_model で機械学習の確率を使う"""
     rng = np.random.default_rng(seed)
-    game = prepare_game(sim, away, home)
+    game = prepare_game(sim, away, home, ml_model)
     results = [simulate_game(sim, game, rng, record=(i == 0)) for i in range(n)]
     df = pd.DataFrame([{k: r[k] for k in ('away', 'home', 'winner', 'innings')} for r in results])
     inn = {}

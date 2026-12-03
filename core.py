@@ -760,6 +760,8 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
             # wOBA の係数の算出結果（表示用）と、条件別 wOBA 用の打席の表
             type_model['woba_weights'] = compute_woba_weights(df_runs, re24)
             type_model['pa'] = build_pa_table(runs_recent, df_players, type_model)
+            # 機械学習のモデル（ml.py）はアプリで別にキャッシュして作るので、材料だけ持たせておく
+            type_model['runs'], type_model['re24'], type_model['players'] = df_runs, re24, df_players
     else:
         re24 = pd.DataFrame(
             np.full((3, 8), np.nan),
@@ -815,7 +817,7 @@ FASTBALLS = ('ストレート', 'ツーシーム', 'シュート')
 def add_woba_columns(df: pd.DataFrame) -> pd.DataFrame:
     """
     打席ごとの wOBA の分子・分母、ISO・K% 用の列を付ける（add_result_columns の後に使う）。
-      woba_num: 四球0.70・死球0.73・単打0.89・二塁打1.27・三塁打1.61・本塁打2.10（敬遠・凡退は 0）
+      woba_num: WOBA_W の係数（NPB 2026。四球0.726・死球0.735・単打0.889・二塁打1.360・三塁打1.858・本塁打2.164。敬遠・凡退は 0）
       woba_den: 1（敬遠・犠打と、結果を判定できなかった打席は 0）
     """
     out = df.copy()

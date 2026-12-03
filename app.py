@@ -19,12 +19,12 @@ import importlib
 # Streamlit Cloud は、GitHub に push された新しい app.py を実行しても、前回読み込んだ
 # 古い core.py などをメモリ（sys.modules）に残したままにすることがある。その状態で
 # 新しく追加した名前を import すると ImportError になるため、自作モジュールは毎回
-# 読み込み直す。依存する順（core → game_sim → github_sync）に
+# 読み込み直す。依存する順（core → ml → game_sim → github_sync）に
 # 1つずつ「読み込み直してから次を import する」こと。まとめて import してから reload すると、
 # game_sim の import 時点ではまだ古い core が残っていて ImportError になる（2026-11-26）。
 import sys
 _LOCAL_MODULES = []
-for _name in ('core', 'game_sim', 'github_sync'):
+for _name in ('core', 'ml', 'game_sim', 'github_sync'):
     _LOCAL_MODULES.append(importlib.reload(sys.modules[_name]) if _name in sys.modules
                           else importlib.import_module(_name))
 
@@ -44,6 +44,7 @@ from core import (
     woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND,
 )
 import game_sim
+import ml
 # build_model_from_dfs の戻り値に df_team_batting_stats（対戦球団ごとの
 # 打率・得点期待値）と df_situational_stats（状況別の打率・得点期待値）が
 # 追加されたのに合わせて main() 側の unpack と page_main() の引数を拡張。
@@ -137,6 +138,31 @@ def load_model(token: str | None, repo_name: str | None, branch: str | None, cod
         batter_df = pd.read_csv(BATTER_CSV, encoding='utf-8-sig')
 
     return build_model_from_dfs(dfs, batter_df, STATS_DIR, df_players, df_games)
+
+
+@st.cache_resource(show_spinner='機械学習のモデルを学習しています（初回のみ 30 秒ほど）...')
+def load_ml_model(_type_model: dict, n_pa: int, code_version: str = CODE_VERSION):
+    """打席結果を予測する機械学習のモデル（ml.py）。n_pa・code_version が変わったら作り直す"""
+    if _type_model is None or 'runs' not in _type_model:
+        return None
+    return ml.build_ml_model(_type_model['runs'], _type_model.get('players'), _type_model['re24'])
+
+
+def _ml_hands(type_model: dict) -> dict:
+    h = type_model['sim']['hands']
+    return {'bats': h['打'].dropna().to_dict(), 'arm': h['投'].dropna().to_dict()}
+
+
+def _ml_predict_24(mlm: dict, type_model: dict, batter_id, weights: dict, hv: str | None,
+                   batter_form: str, pitcher_form: str) -> pd.DataFrame:
+    """機械学習の 24 場面の予測。ホーム/ビジターが決まっていなければ両方の平均"""
+    hands = _ml_hands(type_model)
+    homes = [hv == 'ホーム'] if hv else [True, False]
+    tabs = [ml.predict_24(mlm, batter_id, weights, h, hands, batter_form, pitcher_form) for h in homes]
+    out = tabs[0].copy()
+    num = out.columns[2:]
+    out[num] = sum(t[num] for t in tabs) / len(tabs)
+    return out
 
 
 @st.cache_data(show_spinner='投手データを読み込んでいます...')
@@ -830,6 +856,40 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
                    '速球派 = 速球の平均球速と奪三振率の z 値の平均が 0 以上。'
                    '両打の打者は投手の逆側の打席として数える。')
 
+    # ---- 機械学習（打席結果の確率）による予測 ----
+    mlm = load_ml_model(type_model, len(type_model['runs']), CODE_VERSION) if batter_id is not None else None
+    df_ml = None
+    if mlm is not None:
+        st.subheader('🤖 機械学習による予測')
+        df_ml = _ml_predict_24(mlm, type_model, batter_id, weights, hv, batter_form, pitcher_form)
+        row = df_ml[(df_ml['アウト'] == out) & (df_ml['ランナー'] == runner)].iloc[0]
+        g1, g2, g3 = st.columns(3)
+        g1.metric('機械学習の期待得点', f"{row['機械学習の期待得点']:.3f}",
+                  delta=f"{row['機械学習の期待得点'] - row['基礎RE24']:+.3f}",
+                  help='RE24 ＋ Σ 結果の確率 × その場面でその結果が出たときの得点価値（ΔRE）の平均')
+        cb = ml.cluster_of(mlm, '打者', batter_id)
+        g2.metric('打者のクラスター', cb['名前'] if cb else '不明', help='k-means で成績の特徴から分けたグループ')
+        if pitcher == ALL_P:
+            g3.metric('投手のクラスター', f'{opponent} の投手全体')
+        else:
+            cp = ml.cluster_of(mlm, '投手', pitcher)
+            g3.metric('投手のクラスター', cp['名前'] if cp else '不明')
+        probs = row[[ml.EVENT_LABEL[e] for e in ml.EVENTS]].astype(float)
+        fig_p = go.Figure(go.Bar(x=probs.index, y=probs.values, text=[f'{v:.1%}' for v in probs.values],
+                                 textposition='outside'))
+        fig_p.update_layout(title=f'この打席の結果の確率（{out}アウト・{runner}）', yaxis_tickformat='.0%',
+                            height=300, margin=dict(l=20, r=20, t=50, b=30))
+        st.plotly_chart(fig_p, width='stretch')
+        st.caption('勾配ブースティング（scikit-learn）で、打者・投手の成績、左右、アウト・走者、ホーム/ビジター、'
+                   'クラスターから1打席の結果7種類の確率を予測しています。2026年のデータでは、上の足し算の式より'
+                   '打席の得点価値の予測誤差が小さくなりました（README「機械学習」）。'
+                   + ('' if hv else 'ホーム/ビジターは両方の平均です。'))
+        with st.expander('クラスター（k-means）の中身'):
+            for role, c in (('打者', mlm['cluster_b']), ('投手', mlm['cluster_p'])):
+                sil = c['silhouette'][c['k']]
+                st.caption(f"{role}: {c['k']} グループ（シルエット係数 {sil:.2f}。0.2 前後なのでグループの境目ははっきりしない）")
+                st.dataframe(c['centers'].round(3), width='stretch')
+
     # ---- 対戦球団ごとの実測打率・得点期待値（状況別ではない） ----
     row = filter_team_batting_stats_by_batter(df_team_batting_stats, batter)
     row = row[row['対戦球団'] == opponent]
@@ -879,10 +939,14 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     with tab_chart:
         st.plotly_chart(plot_24_bar(df_all, batter, vs_label), width='stretch')
     with tab_table:
-        df_show = df_all[['アウト','ランナー','打者wOBA','投手補正','相性補正','対戦wOBA予測','基礎RE24','補正後期待得点']]
+        df_show = df_all[['アウト','ランナー','打者wOBA','投手補正','相性補正','対戦wOBA予測','基礎RE24','補正後期待得点']].copy()
+        grad = ['基礎RE24', '補正後期待得点']
+        if df_ml is not None:
+            df_show['機械学習の期待得点'] = df_ml['機械学習の期待得点'].round(3).to_numpy()
+            grad.append('機械学習の期待得点')
         st.dataframe(
             df_show.style.background_gradient(
-                subset=['基礎RE24','補正後期待得点'], cmap='RdYlGn', vmin=0,
+                subset=grad, cmap='RdYlGn', vmin=0,
             ),
             width='stretch', height=600,
         )
@@ -965,6 +1029,9 @@ def page_simulation(type_model):
                '調子を使います。先発は今季の先発での対戦打者数で降板し、その後はチームの救援陣が投げます。')
 
     auto_form = st.toggle('調子を直近の成績から自動で設定する（オフ = 全員「普通」）', value=False, key='sim_auto_form')
+    use_ml = st.toggle('打席結果の確率を機械学習で出す（オフ = log5）', value=False, key='sim_use_ml',
+                       help='機械学習では、アウト・走者・ホーム/ビジターによっても確率が変わります。'
+                            '2026年のポストシーズンでは、試合の得点・勝敗の当たり具合は log5 の方が良かったので既定はオフ')
     ca, ch = st.columns(2)
     with ca:
         away = _sim_team_inputs(sim, type_model, 'away', 'ビジター（先攻）', 4, auto_form)
@@ -976,7 +1043,9 @@ def page_simulation(type_model):
         st.warning('同じ球団同士になっています。')
     if st.button('▶ シミュレーション開始', type='primary', key='sim_run'):
         with st.spinner(f'{n} 試合をシミュレーション中...'):
-            st.session_state['sim_result'] = (game_sim.simulate_many(sim, away, home, n=n, seed=None), away, home)
+            mlm = load_ml_model(type_model, len(type_model['runs']), CODE_VERSION) if use_ml else None
+            st.session_state['sim_result'] = (game_sim.simulate_many(sim, away, home, n=n, seed=None, ml_model=mlm),
+                                              away, home)
 
     if 'sim_result' not in st.session_state:
         return
