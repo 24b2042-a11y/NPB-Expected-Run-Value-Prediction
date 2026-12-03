@@ -26,6 +26,7 @@ npb_scraper.py — NPB 公式サイト（npb.jp）から過去シーズンの一
   python npb_scraper.py --season 2025                 # 2025年の全試合（約900試合・約25分）
   python npb_scraper.py --season 2025 --limit 5       # 試しに5試合
   python npb_scraper.py --players                     # 取得済みの全シーズンの選手ページ（投打・氏名）
+  python npb_scraper.py --season 2025 --refetch       # 取得済みの試合も作り直す（ページは data/past/_html に保存してあるので、2回目からはネット不要）
 途中で止めても、もう一度実行すると取得済みの試合は飛ばす。
 """
 import os
@@ -148,8 +149,8 @@ def _line_score(soup) -> dict:
         for td in tr.find_all('td'):
             if 'total-1' in (td.get('class') or []):
                 break
-            t = td.get_text(strip=True)
-            out[side].append(int(t) if t.isdigit() else 0)
+            m = re.match(r'\d+', td.get_text(strip=True))   # サヨナラの回は '1x'、攻撃なしは 'X'
+            out[side].append(int(m.group()) if m else 0)
     return out
 
 
@@ -195,10 +196,20 @@ def parse_playbyplay(html: str) -> tuple[pd.DataFrame, list[str]]:
         runners = RUNNERS.get(tds[1].get_text(strip=True).replace('\xa0', ''), '')
         link = tds[2].find('a', href=RE_PLAYER)
         name, pid = _player(link) if link is not None else ('', None)
-        cur['rows'].append({
-            'outs': outs, 'runners': runners, 'pa': link is not None, '選手名': name, '打者ID': pid,
+        text = _text(tds[4])
+        rows_ = cur['rows']
+        # 打席の結果と同時に起きた走者のプレー（三振と盗塁死の併殺など）は、打席の前の状況で次の行に書かれる。
+        # 直前の打席の行と状況が同じ走者の行は、その打席の本文に付けてまとめる
+        if (link is None and rows_ and rows_[-1]['pa']
+                and (rows_[-1]['outs'], rows_[-1]['runners']) == (outs, runners)):
+            rows_[-1]['text'] += ' ' + text
+            continue
+        # 途中交代（代打が出てカウントを引き継ぐ）・途中終了（走者アウトで攻撃終了）は打席が完了していない
+        pa = link is not None and not re.search(r'途中交代|途中終了', text)
+        rows_.append({
+            'outs': outs, 'runners': runners, 'pa': pa, '選手名': name, '打者ID': pid,
             'カウント': tds[3].get_text(strip=True).replace('\xa0', '').replace('より', ''),
-            'text': _text(tds[4]), 'pitcher': pitcher[defense], 'attack': attack,
+            'text': text, 'pitcher': pitcher[defense], 'attack': attack,
         })
 
     problems, out = [], []
@@ -229,7 +240,7 @@ def parse_playbyplay(html: str) -> tuple[pd.DataFrame, list[str]]:
         for k, (row, r) in enumerate(zip(rows, runs)):
             score[side] += r
             note = f" 先 {score['away']}-{score['home']} 後"
-            if not row['pa'] and k < len(rows) - 1:   # 走者の行は次の打席の本文の前に付ける
+            if not row['選手名'] and k < len(rows) - 1:   # 走者の行は次の打席の本文の前に付ける
                 prefix += row['text'] + ' '
                 continue
             seq += 1
@@ -269,10 +280,17 @@ def parse_player(html: str) -> dict:
 # ============================================================
 # 実行
 # ============================================================
-def fetch_season(year: int, sleep_sec: float = 1.5, limit: int | None = None) -> None:
+def fetch_season(year: int, sleep_sec: float = 1.5, limit: int | None = None, refetch: bool = False) -> None:
+    """
+    その年の全試合を取得する。取得したページは data/past/_html/{年}/ に圧縮して保存し（git には入れない）、
+    2回目以降はネットに接続せずそこから読み直す。refetch=True で取得済みの CSV も作り直す
+    """
+    import gzip
     season_dir = os.path.join(PAST_DIR, str(year))
     game_dir = os.path.join(season_dir, 'gamedata')
+    html_dir = os.path.join(PAST_DIR, '_html', str(year))
     os.makedirs(game_dir, exist_ok=True)
+    os.makedirs(html_dir, exist_ok=True)
     games_path = os.path.join(season_dir, 'games.csv')
     if os.path.exists(games_path):
         games = pd.read_csv(games_path, encoding='utf-8-sig', dtype=str)
@@ -281,23 +299,33 @@ def fetch_season(year: int, sleep_sec: float = 1.5, limit: int | None = None) ->
         games = list_games(year, sleep_sec)
         games.to_csv(games_path, index=False, encoding='utf-8-sig', lineterminator='\n')
     print(f'{year}年: {len(games)} 試合（{games["区分"].value_counts().to_dict()}）')
-    have = {f.split('_', 1)[0] for f in os.listdir(game_dir)}
+    have = set() if refetch else {f.split('_', 1)[0] for f in os.listdir(game_dir)}
     todo = games[~games['試合ID'].isin(have)]
     if limit:
         todo = todo.head(limit)
-    n_ng = 0
+    n_ng, n_warn = 0, 0
     for i, g in enumerate(todo.itertuples(index=False), 1):
-        try:
-            resp = _get(g.URL + 'playbyplay.html', sleep_sec)
-        except requests.RequestException as e:
-            print(f'[{i}/{len(todo)}] {g.試合ID} 通信エラー {e}')
-            n_ng += 1
-            continue
-        if resp.status_code != 200:
-            print(f'[{i}/{len(todo)}] {g.試合ID} HTTP {resp.status_code}')
-            n_ng += 1
-            continue
-        df, problems = parse_playbyplay(resp.text)
+        cache = os.path.join(html_dir, f'{g.試合ID}.html.gz')
+        if os.path.exists(cache):
+            with gzip.open(cache, 'rt', encoding='utf-8') as fh:
+                html = fh.read()
+        else:
+            try:
+                resp = _get(g.URL + 'playbyplay.html', sleep_sec)
+            except requests.RequestException as e:
+                print(f'[{i}/{len(todo)}] {g.試合ID} 通信エラー {e}')
+                n_ng += 1
+                continue
+            if resp.status_code != 200:
+                print(f'[{i}/{len(todo)}] {g.試合ID} HTTP {resp.status_code}')
+                n_ng += 1
+                continue
+            html = resp.text
+            with gzip.open(cache, 'wt', encoding='utf-8') as fh:
+                fh.write(html)
+        for old in [f for f in os.listdir(game_dir) if f.startswith(g.試合ID + '_')]:
+            os.remove(os.path.join(game_dir, old))
+        df, problems = parse_playbyplay(html)
         if df.empty:
             print(f'[{i}/{len(todo)}] {g.試合ID} プレーバイプレーなし')
             n_ng += 1
@@ -306,8 +334,16 @@ def fetch_season(year: int, sleep_sec: float = 1.5, limit: int | None = None) ->
         df.to_csv(os.path.join(game_dir, f'{g.試合ID}_{card}_details.csv'), index=False, encoding='utf-8-sig',
                   lineterminator='\n')
         msg = f'[{i}/{len(todo)}] {g.試合ID} {g.日付} {g.ホーム}-{g.ビジター} {len(df)}打席'
-        print(msg + (f'  ⚠ {"; ".join(problems)}' if problems else ''))
-    print(f'完了: {len(todo) - n_ng} 試合 / 失敗 {n_ng}')
+        # 最後の行の得点表記が試合のスコアと一致するか
+        m = re.search(r'先 (\d+)-(\d+) 後', df['本文'].iloc[-1])
+        if not m or (m.group(1), m.group(2)) != (str(g.ビジター得点), str(g.ホーム得点)):
+            problems.append('試合のスコアと合わない')
+        if problems:
+            n_warn += 1
+            print(msg + f'  ⚠ {"; ".join(problems)}')
+        elif i % 50 == 0:
+            print(msg)
+    print(f'完了: {len(todo) - n_ng} 試合 / 失敗 {n_ng} / 得点が合わない {n_warn}')
 
 
 def fetch_players(sleep_sec: float = 1.5) -> None:
@@ -321,16 +357,20 @@ def fetch_players(sleep_sec: float = 1.5) -> None:
     old = pd.read_csv(path, encoding='utf-8-sig', dtype=str) if os.path.exists(path) else pd.DataFrame(columns=['選手ID'])
     todo = sorted(ids - set(old['選手ID']))
     print(f'選手 {len(ids)} 人のうち、未取得 {len(todo)} 人を取得します')
-    rows = []
+    rows, failed = [], []
     for i, pid in enumerate(todo, 1):
         try:
             resp = _get(f'/bis/players/{pid}.html', sleep_sec)
             if resp.status_code == 200:
                 rows.append({'選手ID': pid, **parse_player(resp.text)})
-        except requests.RequestException:
-            pass
+            else:
+                failed.append(f'{pid}(HTTP {resp.status_code})')
+        except requests.RequestException as e:
+            failed.append(f'{pid}({type(e).__name__})')
         if i % 50 == 0:
             print(f'  {i}/{len(todo)}')
+    if failed:
+        print(f'取得できなかった選手 {len(failed)} 人（もう一度実行すると取り直す）: {", ".join(failed[:10])}')
     new = pd.concat([old, pd.DataFrame(rows)], ignore_index=True)
     new['選手名_key'] = new['選手名'].map(_name_key)
     # スポナビの選手ID（data/players.csv。2026年の選手）と氏名で対応させる。同名が複数いれば対応させない
@@ -355,6 +395,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description='NPB 公式サイトから過去シーズンのプレーバイプレーを取得する')
     ap.add_argument('--season', type=int, nargs='*', default=[], help='取得する年（例: 2023 2024 2025）')
     ap.add_argument('--players', action='store_true', help='取得済みの試合に出てくる選手のページ（投打・氏名）を取得')
+    ap.add_argument('--refetch', action='store_true', help='取得済みの試合も作り直す（保存済みのページがあればネットに接続しない）')
     ap.add_argument('--limit', type=int, default=None, help='試しに取得する試合数')
     ap.add_argument('--sleep', type=float, default=1.5, help='リクエスト間隔（秒）。1.5 秒以上にする')
     args = ap.parse_args()
@@ -362,6 +403,6 @@ if __name__ == '__main__':
         ap.print_help()
         sys.exit(0)
     for y in args.season:
-        fetch_season(y, max(args.sleep, 1.0), args.limit)
+        fetch_season(y, max(args.sleep, 1.0), args.limit, args.refetch)
     if args.players:
         fetch_players(max(args.sleep, 1.0))

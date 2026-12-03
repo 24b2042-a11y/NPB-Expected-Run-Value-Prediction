@@ -9,3 +9,6 @@ results/
 .streamlit/secrets.toml
 # エディタ設定
 .vscode/
+
+# 過去シーズンの取得済みページ（npb_scraper.py のキャッシュ）
+data/past/_html/
