@@ -182,7 +182,7 @@ def _player_features(t: pd.DataFrame, src: pd.DataFrame | None, lg: np.ndarray, 
     pbat = model.get('pitcher_bat')
     for role, col in (('b', '打者ID'), ('p', '投手ID')):
         r, n = rates[role] if rates is not None else _rates(src, col, lg, pbat if role == 'b' else None)
-        m = r.reindex(t[col]).to_numpy()
+        m = r.reindex(t[col]).to_numpy(copy=True)   # pandas 3 の to_numpy() は書き込み不可のことがある
         miss = np.isnan(m).any(axis=1)
         m[miss] = lg
         if role == 'b' and pbat is not None:   # 打席のない投手が打つときは投手の打撃の平均

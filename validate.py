@@ -511,8 +511,8 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
     y = te['y'].to_numpy()
     lg = m['lg']
     rb, rp = m['rates']['b'][0], m['rates']['p'][0]
-    b = rb.reindex(te['打者ID']).to_numpy()
-    p = rp.reindex(te['投手ID']).to_numpy()
+    b = rb.reindex(te['打者ID']).to_numpy(copy=True)
+    p = rp.reindex(te['投手ID']).to_numpy(copy=True)
     b[np.isnan(b).any(axis=1)] = lg
     p[np.isnan(p).any(axis=1)] = lg
     l5 = b * p / lg
