@@ -865,7 +865,7 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
     Returns: dict
         lg       : リーグ平均 wOBA（打席加重）
         k        : 足し算の式の係数
-        batters  : DataFrame（index=打者ID）打席, wOBA, w（収縮後）, ISO, 長打型, 打, 選手名, 球団（2026年の最後の所属）
+        batters  : DataFrame（index=打者ID）打席, wOBA, w（収縮後。投手の打撃は投手の打席の平均へ）, 投手の打撃, ISO, 長打型, 打, 選手名, 球団（2026年の最後の所属）
         pitchers : DataFrame（index=投手ID）対戦打者, 被wOBA, w（収縮後）, K%, 速球, 速球派, 投, 選手名, 球団
         matchup  : DataFrame（index=打者タイプ, columns=投手タイプ）相性（wOBA の差）
         matchup_n: 同じ形の打席数
@@ -894,7 +894,14 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
                                 ab=('is_bf', 'sum'), tb_extra=('tb_extra', 'sum'),
                                 選手名=('選手名', 'first'))
     b['wOBA'] = (b['num'] / b['打席']).where(b['打席'] > 0)
-    b['w'] = (b['num'] + c_bat * lg) / (b['打席'] + c_bat)
+    # 投手の打撃（セ・リーグの DH なしの試合）は、リーグ平均ではなく「投手の打席の平均」へ収縮する（2026-12-03）。
+    # 投手 = 投手として対戦した打者数が自分の打席数以上の選手（二刀流で打者として出ている選手は除く）。ml.py・game_sim.py と同じ定義
+    bf_as_pitcher = df['投手ID'].value_counts()
+    b['投手の打撃'] = b.index.to_series().map(bf_as_pitcher).fillna(0) >= b['打席']
+    pb = b[b['投手の打撃']]
+    lg_pb = float(pb['num'].sum() / pb['打席'].sum()) if pb['打席'].sum() >= 50 else lg
+    prior = np.where(b['投手の打撃'], lg_pb, lg)
+    b['w'] = (b['num'] + c_bat * prior) / (b['打席'] + c_bat)
     b['球団'] = b.index.to_series().map(last_bat_team)
     lg_iso = b['tb_extra'].sum() / b['ab'].sum()
     b['ISO'] = (b['tb_extra'] + C_ISO * lg_iso) / (b['ab'] + C_ISO)
@@ -951,7 +958,8 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
     return {'lg': lg, 'k': k, 'batters': b, 'pitchers': p, 'matchup': matchup, 'matchup_n': matchup_n,
             'use_style': use_style,
             'params': {'C_BAT': c_bat, 'C_PIT': c_pit, 'C_MATCH': c_match,
-                       'ISO境目': float(iso_cut), 'lg_ISO': float(lg_iso), 'lg_K%': float(lg_k)}}
+                       'ISO境目': float(iso_cut), 'lg_ISO': float(lg_iso), 'lg_K%': float(lg_k),
+                       '投手の打撃wOBA': lg_pb}}
 
 
 BATTER_TYPES  = ['右打・長打型', '右打・巧打型', '左打・長打型', '左打・巧打型']
