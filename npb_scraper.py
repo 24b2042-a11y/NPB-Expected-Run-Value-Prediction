@@ -224,6 +224,17 @@ def parse_playbyplay(html: str) -> tuple[pd.DataFrame, list[str]]:
         side = rows[0]['attack']
         idx = h['inning'] - 1
         total = ls[side][idx] if idx < len(ls[side]) else None
+        # 走者の行（盗塁など）の状況が記録の誤りで前後の行と合わない（得点がマイナスになる）ときは、
+        # その行の状況は使わず、本文だけ次の行の前に付ける（例: 2025/05/23 中日-阪神 6回裏、敬遠の後の盗塁の行が「走者なし」）
+        k = 1
+        while k < len(rows) - 1:
+            a, b = rows[k], rows[k + 1]
+            if (not a['選手名']
+                    and N_RUNNERS[a['runners']] - N_RUNNERS[b['runners']] - (b['outs'] - a['outs']) < 0):
+                b['text'] = a['text'] + ' ' + b['text']
+                del rows[k]
+                continue
+            k += 1
         # 各行で入った得点 = (塁上の走者 + 打者) − (次の行の走者) − (増えたアウト)
         runs = []
         for k in range(len(rows) - 1):
