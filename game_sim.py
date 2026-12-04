@@ -154,7 +154,7 @@ def build_sim_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, type
                      for team, g in relief[close[~d['先発']]].groupby(['守備球団', '投手ID']).size().groupby(level=0)}
     bullpen_other = {team: g.droplevel(0).to_dict()
                      for team, g in relief[~close[~d['先発']]].groupby(['守備球団', '投手ID']).size().groupby(level=0)}
-    starters = d[d['先発']].groupby(['守備球団', '投手ID']).size()
+    starters = d[d['先発']].groupby(['守備球団', '投手ID'])['game_id'].nunique()   # 先発した試合数
     team_starters = {team: g.droplevel(0).sort_values(ascending=False).to_dict()
                      for team, g in starters.groupby(level=0)}
 

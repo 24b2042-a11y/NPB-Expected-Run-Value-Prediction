@@ -32,6 +32,8 @@ for _name in ('core', 'ml', 'game_sim', 'github_sync'):
 # core.py だけを直すと古い core.py で作った結果（列の足りない df_woba など）が使われ続ける。
 # core.py などの中身のハッシュを引数として渡し、自作モジュールが変わったらキャッシュを作り直す。
 import hashlib
+import re
+import unicodedata
 CODE_VERSION = hashlib.md5(b''.join(
     open(_m.__file__, 'rb').read() for _m in _LOCAL_MODULES
 )).hexdigest()[:12]
@@ -67,6 +69,36 @@ st.set_page_config(
     layout='wide',
     initial_sidebar_state='expanded',
 )
+
+# 見切れ対策（2026-12-03）
+#  - 指標（st.metric）のラベルは折り返して全文を出す
+#  - 文字の指標（タイプ・クラスター名など）は text_metric で小さめの文字にして折り返す
+st.markdown("""
+<style>
+[data-testid="stMetricLabel"] p, [data-testid="stMetricLabel"] div {
+    white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+}
+[class*="st-key-textmetric"] [data-testid="stMetricValue"] {
+    font-size: 1.35rem !important; line-height: 1.45 !important;
+}
+[class*="st-key-textmetric"] [data-testid="stMetricValue"] div {
+    white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+def text_metric(col, label: str, value: str, key: str, help: str | None = None) -> None:
+    """文字の値の指標（数字用の大きな文字だと見切れるため、小さめの文字で折り返して表示する）"""
+    with col.container(key=f'textmetric_{key}'):
+        st.metric(label, value, help=help)
+
+
+def name_matches(query: str, name) -> bool:
+    """選手名の検索。空白（半角・全角）の有無と全角/半角の違いを無視する（「佐藤 輝明」でも「佐藤輝明」でも一致）"""
+    def norm(x) -> str:
+        return re.sub(r'\s', '', unicodedata.normalize('NFKC', str(x)))
+    return norm(query) in norm(name)
 
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 BATTER_CSV = os.path.join(BASE_DIR, 'data', 'all_batters_situational.csv')
@@ -340,7 +372,7 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
 
     query = st.text_input('🔍 投手名を入力', key=f'{key_prefix}_query')
     if query:
-        cand = cand[cand['選手名'].str.contains(query, regex=False)]
+        cand = cand[cand['選手名'].map(lambda x: name_matches(query, x))]
     if cand.empty:
         st.warning(f'「{query}」に一致する投手が見つかりません。')
         return
@@ -606,7 +638,7 @@ def page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_seas
         pool = names if team_sel == '全球団' else names[names['所属'] == team_sel]
         candidates = sorted(pool['選手名'].unique().tolist())
         if query:
-            candidates = [b for b in candidates if query in b]
+            candidates = [b for b in candidates if name_matches(query, b)]
 
         if not candidates:
             st.warning('条件に一致する選手が見つかりません。')
@@ -676,7 +708,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     query = st.text_input('🔍 選手名を入力')
 
     if query:
-        candidates = [b for b in all_batters if query in b]
+        candidates = [b for b in all_batters if name_matches(query, b)]
     else:
         candidates = all_batters
 
@@ -814,11 +846,11 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
               delta=delta_str)
 
     t1, t2, t3 = st.columns(3)
-    t1.metric('打者タイプ', res['打者タイプ'] or '不明')
+    text_metric(t1, '打者タイプ', res['打者タイプ'] or '不明', key='bat_type')
     if pitcher == ALL_P:
-        t2.metric('投手タイプ', f'{opponent} の投手全体', help='登板の多さで重み付けした平均')
+        text_metric(t2, '投手タイプ', f'{opponent} の投手全体', key='pit_type', help='登板の多さで重み付けした平均')
     else:
-        t2.metric('投手タイプ', res['投手タイプ'] or '不明')
+        text_metric(t2, '投手タイプ', res['投手タイプ'] or '不明', key='pit_type')
     # 相手の投手陣・守備の強さの目安として、相手チームの1試合平均失点を出す
     avg_ra, n_team_games = get_team_avg_runs_allowed(df_team_runs, opponent)
     t3.metric(f'{opponent} の1試合平均失点',
@@ -868,12 +900,13 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
                   delta=f"{row['機械学習の期待得点'] - row['基礎RE24']:+.3f}",
                   help='RE24 ＋ Σ 結果の確率 × その場面でその結果が出たときの得点価値（ΔRE）の平均')
         cb = ml.cluster_of(mlm, '打者', batter_id)
-        g2.metric('打者のクラスター', cb['名前'] if cb else '不明', help='k-means で成績の特徴から分けたグループ')
+        text_metric(g2, '打者のクラスター', cb['名前'] if cb else '不明', key='bat_cluster',
+                    help='k-means で成績の特徴から分けたグループ')
         if pitcher == ALL_P:
-            g3.metric('投手のクラスター', f'{opponent} の投手全体')
+            text_metric(g3, '投手のクラスター', f'{opponent} の投手全体', key='pit_cluster')
         else:
             cp = ml.cluster_of(mlm, '投手', pitcher)
-            g3.metric('投手のクラスター', cp['名前'] if cp else '不明')
+            text_metric(g3, '投手のクラスター', cp['名前'] if cp else '不明', key='pit_cluster')
         probs = row[[ml.EVENT_LABEL[e] for e in ml.EVENTS]].astype(float)
         fig_p = go.Figure(go.Bar(x=probs.index, y=probs.values, text=[f'{v:.1%}' for v in probs.values],
                                  textposition='outside'))
@@ -1144,36 +1177,49 @@ def page_woba(type_model):
     pa_all['対戦球団'] = pa_all['投手球団' if role == '打者' else '打者球団']
     pa_all['自球団'] = pa_all['打者球団' if role == '打者' else '投手球団']
 
-    cnt = (pa_all.groupby(f'{me}ID').agg(名前=(f'{me}名', 'first'), 球団=('自球団', 'last'), 打席=('結果', 'size'))
+    # 選択欄の打席数は、下の成績の既定（期間 = レギュラーシーズン全体）と同じ数え方にする
+    pa_all['_reg'] = pa_all['区分'].eq('レギュラーシーズン')
+    cnt = (pa_all.groupby(f'{me}ID').agg(名前=(f'{me}名', 'first'), 球団=('自球団', 'last'), 打席=('_reg', 'sum'))
            .sort_values('打席', ascending=False))
     q = st.text_input('🔍 選手名を入力', key='woba_query')
-    cand = cnt[cnt['名前'].astype(str).str.contains(q)] if q else cnt
+    cand = cnt[cnt['名前'].map(lambda x: name_matches(q, x))] if q else cnt
     if cand.empty:
         st.warning('一致する選手がいません。')
         return
     pid = st.selectbox('選手', list(cand.index), index=_first_index(list(cand.index), q, f'woba_player_{role}'),
                        placeholder='選手を選んでください',
-                       format_func=lambda x: f"{cnt.loc[x, '名前']}（{cnt.loc[x, '球団']}／{int(cnt.loc[x, '打席'])} 打席）",
+                       format_func=lambda x: f"{cnt.loc[x, '名前']}（{cnt.loc[x, '球団']}／レギュラーシーズン {int(cnt.loc[x, '打席'])} 打席）",
                        key=f'woba_player_{role}')
     if pid is None:
         st.info('選手名を入力するか、一覧から選手を選んでください。')
         return
 
     st.markdown('**条件**')
-    c1, c2, c3 = st.columns(3)
+    # 複数選択はボタン（pills）にする。狭い列の multiselect は選んだ項目が見切れるため（2026-12-03）
+    def _pick(label, options, key, fmt=str):
+        return st.pills(label, options, selection_mode='multi', default=options, format_func=fmt, key=key) or []
+    c1, c2 = st.columns(2)
     with c1:
         period = st.selectbox('期間', ['レギュラーシーズン全体', 'シーズン前半', 'シーズン後半', '直近10試合',
                                       '直近30試合', 'ポストシーズン', '全試合'], key='woba_period')
-        lr = st.multiselect(f'{opp}の左右', ['右', '左'], default=['右', '左'], key='woba_lr')
     with c2:
-        types = sorted(pa_all['相手のタイプ'].dropna().unique())
-        typ = st.multiselect(f'{opp}のタイプ', types, default=types, key=f'woba_type_{role}')
-        teams = sorted(pa_all['対戦球団'].dropna().unique())
-        tms = st.multiselect('対戦球団', teams, default=teams, key='woba_teams')
-    with c3:
         runner = st.selectbox('走者', ['すべて', '走者なし', '走者あり', '得点圏', '満塁'], key='woba_runner')
-        outs = st.multiselect('アウト', [0, 1, 2], default=[0, 1, 2], key='woba_outs')
-        hv = st.multiselect('ホーム/ビジター', ['ホーム', 'ビジター'], default=['ホーム', 'ビジター'], key='woba_hv')
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        lr = _pick(f'{opp}の左右', ['右', '左'], 'woba_lr')
+    with c2:
+        outs = _pick('アウト', [0, 1, 2], 'woba_outs', fmt=lambda o: f'{o}アウト')
+    with c3:
+        hv = _pick('ホーム/ビジター', ['ホーム', 'ビジター'], 'woba_hv')
+    types = sorted(pa_all['相手のタイプ'].dropna().unique())
+    typ = _pick(f'{opp}のタイプ', types, f'woba_type_{role}')
+    teams = sorted(pa_all['対戦球団'].dropna().unique())
+    tms = _pick('対戦球団', teams, 'woba_teams')
+    st.caption('ボタンを押すと、その条件を外す／戻す（全部選んだ状態 = 絞り込みなし）')
+    empty = [lab for lab, sel in ((f'{opp}の左右', lr), ('アウト', outs), ('ホーム/ビジター', hv),
+                                  (f'{opp}のタイプ', typ), ('対戦球団', tms)) if not sel]
+    if empty:
+        st.warning(f"{'・'.join(empty)} が1つも選ばれていないので、該当する打席がありません。")
 
     def _apply(df, player=None):
         if period == 'ポストシーズン':
@@ -1220,7 +1266,8 @@ def page_woba(type_model):
                   delta=f"{s['wOBA'] - lw:+.3f}" if pd.notna(s['wOBA']) else None,
                   delta_color='normal' if role == '打者' else 'inverse')
     m3.metric('打席', f"{s['打席']}")
-    m4.metric('打率 / 出塁率 / 長打率', f"{_fmt3(s['打率'])} / {_fmt3(s['出塁率'])} / {_fmt3(s['長打率'])}")
+    text_metric(m4, '打率 / 出塁率 / 長打率', f"{_fmt3(s['打率'])} / {_fmt3(s['出塁率'])} / {_fmt3(s['長打率'])}",
+                key='woba_slash')
     if s['打席'] < 50:
         st.caption('※ 打席が少ないので、偶然の影響が大きい値です（50打席で wOBA の標準誤差は約 ±0.07）。')
     st.dataframe(pd.DataFrame([{k: v for k, v in s.items() if k not in ('打率', '出塁率', '長打率', 'wOBA')}]),
