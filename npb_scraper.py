@@ -198,11 +198,14 @@ def parse_playbyplay(html: str) -> tuple[pd.DataFrame, list[str]]:
         name, pid = _player(link) if link is not None else ('', None)
         text = _text(tds[4])
         rows_ = cur['rows']
-        # 打席の結果と同時に起きた走者のプレー（三振と盗塁死の併殺など）は、打席の前の状況で次の行に書かれる。
-        # 直前の打席の行と状況が同じ走者の行は、その打席の本文に付けてまとめる
-        if (link is None and rows_ and rows_[-1]['pa']
+        # 打席の結果と同時に起きた走者のプレー（三振と盗塁死の併殺など）や、打席の途中の交代（途中交代）は、
+        # 完了した打席の行の後に「打席の前の状況」で書かれる。直前の打席の行と状況が同じ未完了の行は、その打席にまとめる
+        # （走者のプレーは本文に付け、途中交代の行は捨てる）
+        unfinished = link is None or re.search(r'途中交代|途中終了', text)
+        if (unfinished and rows_ and rows_[-1]['pa']
                 and (rows_[-1]['outs'], rows_[-1]['runners']) == (outs, runners)):
-            rows_[-1]['text'] += ' ' + text
+            if link is None:
+                rows_[-1]['text'] += ' ' + text
             continue
         # 途中交代（代打が出てカウントを引き継ぐ）・途中終了（走者アウトで攻撃終了）は打席が完了していない
         pa = link is not None and not re.search(r'途中交代|途中終了', text)
