@@ -725,13 +725,15 @@ def get_player_current_team(df_stats: pd.DataFrame, batter_name: str) -> str | N
 # モデル一括構築（DataFrame リストから）
 # ============================================================
 def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats_dir: str | None = None,
-                         df_players: pd.DataFrame | None = None, df_games: pd.DataFrame | None = None):
+                         df_players: pd.DataFrame | None = None, df_games: pd.DataFrame | None = None,
+                         past_stats: pd.DataFrame | None = None):
     """
     dfs: GitHub から読み込んだ _details.csv の DataFrame リスト
     batter_df: 対戦相手別・球場別打撃成績（all_batters_situational.csv 相当）の DataFrame
     stats_dir: 過去3年成績 CSV が入っているディレクトリ（任意）
     df_players: 選手マスタ（data/players.csv）
     df_games: 試合日（data/games.csv）。「直近の試合」などを試合日の順に並べるのに使う
+    past_stats: 過去シーズンの集計（data/past/season_stats.csv）。選手の実力の推定に過去の打席も使う
     """
     # 調子の判定はポストシーズンも含めた直近の試合で行う（オールスターだけ除く）
     dfs_recent = [d for d in dfs if 'game_id' in d.columns and len(d)
@@ -749,7 +751,7 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
         df_situational_stats   = build_situational_stats(df_runs)
         n_pa     = len(all_df)
         # 打者タイプ × 投手タイプの相性モデル（打者ID・投手ID の列がある新形式のデータのときだけ）
-        type_model = (build_type_model(df_runs, df_players, re24)
+        type_model = (build_type_model(df_runs, df_players, re24, past=past_stats)
                       if {'打者ID', '投手ID'}.issubset(df_runs.columns) and df_runs['投手ID'].notna().any()
                       else None)
         if type_model is not None:
@@ -797,8 +799,10 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
 #     投手: 投げ腕（右/左）× 速球派/技巧派（速球の平均球速と奪三振率 K% の z 値の平均が 0 以上なら速球派）
 #
 #   どれも一球速報（レギュラーシーズン）から計算し、打席の少ない選手・マスはベイズ収縮する
-#     打者wOBA = (分子 + C_BAT × lg) / (分母 + C_BAT)
-#     投手の被wOBA = (分子 + C_PIT × lg) / (分母 + C_PIT)
+#     打者wOBA = (分子 + 過去の分子 + C_BAT × lg) / (分母 + 過去の分母 + C_BAT)
+#     投手の被wOBA = (分子 + 過去の分子 + C_PIT × lg) / (分母 + 過去の分母 + C_PIT)
+#     過去の分子・分母 = 2023〜2025年の打席を、1年前 × 0.5、2年前 × 0.25、3年前 × 0.125 の重みで足したもの
+#                        （その年のリーグ平均との差で得点環境を補正。past_counts。2026-12-10）
 #     相性 = Σ(実際の wOBA 分子 − 期待値) / (Σ分母 + C_MATCH)   期待値 = 打者wOBA + 投手の被wOBA − lg
 # ============================================================
 C_BAT   = 100   # 打者 wOBA をリーグ平均へ寄せる強さ（打席数）。検証で最良だった値
@@ -806,6 +810,52 @@ C_PIT   = 100   # 投手の被 wOBA をリーグ平均へ寄せる強さ
 C_MATCH = 300   # タイプ相性を 0 へ寄せる強さ
 C_ISO   = 100   # タイプ分類用の ISO をリーグ平均へ寄せる強さ（打数）
 C_K     = 70    # タイプ分類用の K% をリーグ平均へ寄せる強さ（対戦打者数）
+PAST_DECAY = 0.5   # 過去シーズンの打席の重み: 1年前 × PAST_DECAY、2年前 × PAST_DECAY²…（検証で決める）
+SEASON_NOW = 2026  # 今シーズン（過去の打席の重みの基準）
+
+
+def past_counts(season_stats: pd.DataFrame | None, role: str, lg_now: float,
+                decay: float = PAST_DECAY, year_now: int = SEASON_NOW) -> pd.DataFrame:
+    """
+    過去シーズン（past_data.py の season_stats.csv）の wOBA の分子・分母を、重みとリーグ平均の補正をして選手ごとに合計する。
+      重み   = decay ^ (今シーズン − 年)
+      分子   = Σ 重み × (wOBA分子 − (その年のリーグ平均 − 今季のリーグ平均) × 分母)   … 得点環境の違いを補正
+      分母   = Σ 重み × 分母
+    role は '打者' か '投手'。Returns: DataFrame（index = スポナビの選手ID）past_num, past_den
+    """
+    if season_stats is None or season_stats.empty or decay <= 0:
+        return pd.DataFrame(columns=['past_num', 'past_den'])
+    s = season_stats
+    lg = s[s['役割'] == 'リーグ'].set_index('年')
+    lg_y = lg['woba_num'] / lg['woba_den']
+    x = s[(s['役割'] == role) & s['スポナビID'].notna() & (s['年'] < year_now)].copy()
+    wt = decay ** (year_now - x['年'])
+    x['past_den'] = wt * x['woba_den']
+    x['past_num'] = wt * (x['woba_num'] - (x['年'].map(lg_y) - lg_now) * x['woba_den'])
+    x['id'] = x['スポナビID'].map(normalize_player_id)
+    return x.groupby('id')[['past_num', 'past_den']].sum()
+
+
+def past_event_counts(season_stats: pd.DataFrame | None, role: str, events: list[str], lg_now: np.ndarray,
+                      decay: float = PAST_DECAY, year_now: int = SEASON_NOW) -> pd.DataFrame:
+    """
+    過去シーズンの結果の数（三振・凡退・四死球・単打…）を、重み decay^(年の差) を掛けて選手ごとに合計する（ml.py・game_sim.py 用）。
+    得点環境の違いは、結果ごとに「今季のリーグの割合 / その年のリーグの割合」を掛けてから、打席数が変わらないように割合を戻して補正する。
+    Returns: DataFrame（index = スポナビの選手ID、columns = events）
+    """
+    if season_stats is None or season_stats.empty or decay <= 0:
+        return pd.DataFrame(columns=events, dtype=float)
+    s = season_stats
+    lg = s[s['役割'] == 'リーグ'].set_index('年')[events]
+    lg = lg.div(lg.sum(axis=1), axis=0)
+    x = s[(s['役割'] == role) & s['スポナビID'].notna() & (s['年'] < year_now)]
+    cnt = x[events].to_numpy(dtype=float)
+    adj = cnt * (np.asarray(lg_now)[None, :] / lg.loc[x['年']].to_numpy())
+    tot, tot_adj = cnt.sum(axis=1, keepdims=True), adj.sum(axis=1, keepdims=True)
+    adj = np.where(tot_adj > 0, adj * tot / np.where(tot_adj > 0, tot_adj, 1), 0.0)
+    wt = (decay ** (year_now - x['年'].to_numpy()))[:, None]
+    out = pd.DataFrame(adj * wt, columns=events, index=x['スポナビID'].map(normalize_player_id).to_numpy())
+    return out.groupby(level=0).sum()
 MIN_PA_FOR_THRESHOLD = 100   # タイプの境目（中央値）を決めるときに使う最低打席数・対戦打者数
 
 # 一球速報の打席結果コード → wOBA の分子の重み
@@ -858,7 +908,8 @@ def _zscore(s: pd.Series, ref: pd.Series) -> pd.Series:
 
 def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24: pd.DataFrame,
                      c_bat: float = C_BAT, c_pit: float = C_PIT, c_match: float = C_MATCH,
-                     use_style: bool = True) -> dict:
+                     use_style: bool = True, past: pd.DataFrame | None = None,
+                     past_decay: float = PAST_DECAY) -> dict:
     """
     打席データ（calc_runs_after の出力。レギュラーシーズンのみを渡す）から相性モデルを作る。
 
@@ -871,6 +922,8 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
         matchup_n: 同じ形の打席数
         params   : 収縮の強さなど
     use_style=False にすると長打型/巧打型・速球派/技巧派を使わず、左右だけの相性になる（検証の比較用）
+    past（past_data.py の season_stats.csv）を渡すと、過去シーズンの打席も重み past_decay^(年の差) で数えて
+    打者 wOBA・投手の被 wOBA を推定する（過去の打席がない選手は今季の打席だけ）
     """
     df = add_woba_columns(add_result_columns(df_runs))
     df = attach_player_info(df, df_players)
@@ -901,7 +954,11 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
     pb = b[b['投手の打撃']]
     lg_pb = float(pb['num'].sum() / pb['打席'].sum()) if pb['打席'].sum() >= 50 else lg
     prior = np.where(b['投手の打撃'], lg_pb, lg)
-    b['w'] = (b['num'] + c_bat * prior) / (b['打席'] + c_bat)
+    # 過去シーズンの打席（重み付き・リーグ平均の補正済み）を足す（2026-12-10）
+    pc = past_counts(past, '打者', lg, past_decay)
+    b['過去の打席'] = b.index.to_series().map(pc['past_den']).fillna(0.0)
+    past_num = b.index.to_series().map(pc['past_num']).fillna(0.0)
+    b['w'] = (b['num'] + past_num + c_bat * prior) / (b['打席'] + b['過去の打席'] + c_bat)
     b['球団'] = b.index.to_series().map(last_bat_team)
     lg_iso = b['tb_extra'].sum() / b['ab'].sum()
     b['ISO'] = (b['tb_extra'] + C_ISO * lg_iso) / (b['ab'] + C_ISO)
@@ -912,7 +969,10 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
     p = df.groupby('投手ID').agg(対戦打者=('woba_den', 'sum'), num=('woba_num', 'sum'),
                                 bf=('is_bf', 'sum'), so=('is_so', 'sum'), 選手名=('投手名', 'first'))
     p['被wOBA'] = (p['num'] / p['対戦打者']).where(p['対戦打者'] > 0)
-    p['w'] = (p['num'] + c_pit * lg) / (p['対戦打者'] + c_pit)
+    pc = past_counts(past, '投手', lg, past_decay)
+    p['過去の対戦打者'] = p.index.to_series().map(pc['past_den']).fillna(0.0)
+    past_num = p.index.to_series().map(pc['past_num']).fillna(0.0)
+    p['w'] = (p['num'] + past_num + c_pit * lg) / (p['対戦打者'] + p['過去の対戦打者'] + c_pit)
     lg_k = p['so'].sum() / p['bf'].sum()
     p['K%'] = (p['so'] + C_K * lg_k) / (p['bf'] + C_K)
     if df_players is not None and not df_players.empty:
@@ -959,7 +1019,9 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
             'use_style': use_style,
             'params': {'C_BAT': c_bat, 'C_PIT': c_pit, 'C_MATCH': c_match,
                        'ISO境目': float(iso_cut), 'lg_ISO': float(lg_iso), 'lg_K%': float(lg_k),
-                       '投手の打撃wOBA': lg_pb}}
+                       '投手の打撃wOBA': lg_pb,
+                       '過去の重み': past_decay if past is not None else 0.0},
+            'past': past, 'past_decay': past_decay}
 
 
 BATTER_TYPES  = ['右打・長打型', '右打・巧打型', '左打・長打型', '左打・巧打型']
@@ -1034,15 +1096,16 @@ def type_matchup_ability(model: dict, batter_id, pitcher_weights: dict | None = 
         brow = b.loc[bid]
         w_b, pa = float(brow['w']), int(brow['打席'])
         power, bats = bool(brow['長打型']), brow.get('打')
+        past_pa = float(brow.get('過去の打席', 0.0) or 0.0)
     else:
-        w_b, pa, power, bats = lg, 0, None, None
+        w_b, pa, power, bats, past_pa = lg, 0, None, None, 0.0
     if batter_w is not None:   # 条件別 wOBA（conditional_batter_woba）で置き換える
         w_b = float(batter_w)
     # 調子: 好調なら打者 wOBA を FORM_RATE 割増し、不調なら割引き
     w_b *= 1 + FORM_RATE * FORM_SIGN.get(batter_form, 0)
     p_mult = 1 - FORM_RATE * FORM_SIGN.get(pitcher_form, 0)   # 投手が好調なら被 wOBA を割引き
 
-    res = {'打者wOBA': w_b, '打者打席': pa, '投手補正': 0.0, '相性補正': 0.0,
+    res = {'打者wOBA': w_b, '打者打席': pa, '打者の過去打席': past_pa, '投手補正': 0.0, '相性補正': 0.0,
            '打者タイプ': None, '投手タイプ': None, '投手': []}
     if not pitcher_weights:
         res['w'] = w_b
@@ -1111,7 +1174,8 @@ def predict_type_one(re24: pd.DataFrame, model: dict, batter_id, pitcher_weights
             '相性補正': round(a['相性補正'], 3), '対戦wOBA予測': round(a['w'], 3),
             '基礎RE24': round(float(base_re), 3) if not np.isnan(base_re) else None,
             '補正後期待得点': round(float(adj), 3) if not np.isnan(adj) else None,
-            '打者タイプ': a['打者タイプ'], '投手タイプ': a['投手タイプ'], '打者打席': a['打者打席']}
+            '打者タイプ': a['打者タイプ'], '投手タイプ': a['投手タイプ'], '打者打席': a['打者打席'],
+            '打者の過去打席': a.get('打者の過去打席', 0.0)}
 
 
 def find_batter_id(model: dict | None, batter_name: str) -> str | None:

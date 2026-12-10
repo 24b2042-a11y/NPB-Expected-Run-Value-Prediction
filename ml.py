@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from core import (RUNNER_LABEL, RUNNER_MAP, add_result_columns, attach_player_info, normalize_player_id,
-                  fastball_velocity, FORM_RATE, FORM_SIGN)
+                  fastball_velocity, FORM_RATE, FORM_SIGN, past_event_counts, PAST_DECAY)
 
 EVENTS = ['SO', 'OUT', 'BB', '1B', '2B', '3B', 'HR']
 EVENT_LABEL = {'SO': '三振', 'OUT': '凡退', 'BB': '四死球', '1B': '単打', '2B': '二塁打', '3B': '三塁打', 'HR': '本塁打'}
@@ -59,14 +59,18 @@ def prepare_pa(df_runs: pd.DataFrame, df_players: pd.DataFrame | None) -> pd.Dat
     return d
 
 
-def _rates(src: pd.DataFrame, col: str, lg: np.ndarray, pitcher_bat: tuple | None = None
-           ) -> tuple[pd.DataFrame, pd.Series]:
+def _rates(src: pd.DataFrame, col: str, lg: np.ndarray, pitcher_bat: tuple | None = None,
+           past: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.Series]:
     """
     選手ごとの結果の割合（リーグ平均へ C_RATE 打席分寄せる）と打席数。
     pitcher_bat = (投手の打者の集合, 投手の打撃の割合) を渡すと、投手が打つ打席は「投手の打撃の平均」へ寄せる
     （セ・リーグは DH なし。リーグ平均へ寄せると投手が平均的な打者に見えてしまう）
+    past = 過去シーズンの結果の数（core.past_event_counts、重み付き）を渡すと、今季の打席に足して数える（2026-12-10）
     """
-    cnt = pd.crosstab(src[col], src['ev']).reindex(columns=EVENTS, fill_value=0)
+    cnt = pd.crosstab(src[col], src['ev']).reindex(columns=EVENTS, fill_value=0).astype(float)
+    if past is not None and len(past):
+        idx = cnt.index.union(past.index)
+        cnt = cnt.reindex(idx, fill_value=0.0) + past.reindex(idx, fill_value=0.0)[EVENTS]
     n = cnt.sum(axis=1)
     prior = np.tile(lg, (len(cnt), 1))
     if pitcher_bat is not None:
@@ -85,8 +89,9 @@ def _pitcher_batting(d: pd.DataFrame, lg: np.ndarray) -> tuple[set, np.ndarray, 
     pa = d['打者ID'].value_counts()
     pb = set(pa.index[pd.Series(pa.index, index=pa.index).map(bf).fillna(0).to_numpy() >= pa.to_numpy()])
     rows = d[d['打者ID'].isin(pb)]
-    dist = (rows['ev'].value_counts(normalize=True).reindex(EVENTS).fillna(0).to_numpy()
-            if len(rows) >= 50 else lg)
+    # 結果の数が 0 の種類（序盤の三塁打など）があると確率 0 → log5 の log が -inf になるので、リーグ平均を 10 打席分混ぜる
+    cnt = rows['ev'].value_counts().reindex(EVENTS).fillna(0).to_numpy()
+    dist = (cnt + 10 * lg) / (cnt.sum() + 10) if len(rows) >= 50 else lg
     return pb, dist, set(bf.index)
 
 
@@ -134,7 +139,10 @@ def _fit_cluster(x: pd.DataFrame, n: pd.Series, kind: str) -> dict:
     from sklearn.cluster import KMeans
     from sklearn.metrics import silhouette_score
     from sklearn.preprocessing import StandardScaler
-    big = x[n.reindex(x.index).fillna(0) >= MIN_PA_CLUSTER]
+    nn = n.reindex(x.index).fillna(0)
+    big = x[nn >= MIN_PA_CLUSTER]
+    if len(big) < 30:   # 学習データが少ない（シーズン序盤など）ときは打席の多い 30 人で学習する
+        big = x.loc[nn.nlargest(min(30, len(x))).index]
     sc = StandardScaler().fit(big)
     z = sc.transform(big)
     best = None
@@ -181,7 +189,8 @@ def _player_features(t: pd.DataFrame, src: pd.DataFrame | None, lg: np.ndarray, 
     rate = {}
     pbat = model.get('pitcher_bat')
     for role, col in (('b', '打者ID'), ('p', '投手ID')):
-        r, n = rates[role] if rates is not None else _rates(src, col, lg, pbat if role == 'b' else None)
+        r, n = (rates[role] if rates is not None
+                else _rates(src, col, lg, pbat if role == 'b' else None, model.get(f'past_{role}')))
         m = r.reindex(t[col]).to_numpy(copy=True)   # pandas 3 の to_numpy() は書き込み不可のことがある
         miss = np.isnan(m).any(axis=1)
         m[miss] = lg
@@ -226,11 +235,13 @@ def _context_features(t: pd.DataFrame) -> pd.DataFrame:
 # 学習
 # ============================================================
 def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24: pd.DataFrame,
-                   dre: pd.Series | None = None) -> dict:
+                   dre: pd.Series | None = None, past: pd.DataFrame | None = None,
+                   past_decay: float = PAST_DECAY) -> dict:
     """
     df_runs: calc_runs_after の出力（学習に使う試合。アプリではレギュラーシーズン全試合）
     re24: 同じ試合の RE24（期待得点の基準と ΔRE の計算に使う）
     dre: 打席ごとの ΔRE（validate.add_targets の dRE。None ならここで計算する）
+    past: 過去シーズンの集計（past_data.py の season_stats.csv）。選手の割合に過去の打席を重み past_decay^(年の差) で足す
     """
     from sklearn.ensemble import HistGradientBoostingClassifier
 
@@ -240,9 +251,11 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
 
     # クラスター（学習データ全体の選手の割合で学習する）
     model = {'lg': lg, 'pitch_profile': _pitch_profile(df_players)}
+    model['past_b'] = past_event_counts(past, '打者', EVENTS, lg, past_decay) if past is not None else None
+    model['past_p'] = past_event_counts(past, '投手', EVENTS, lg, past_decay) if past is not None else None
     model['pitcher_bat'] = _pitcher_batting(d, lg)
-    rb, nb = _rates(d, '打者ID', lg, model['pitcher_bat'])
-    rp, npp = _rates(d, '投手ID', lg)
+    rb, nb = _rates(d, '打者ID', lg, model['pitcher_bat'], model['past_b'])
+    rp, npp = _rates(d, '投手ID', lg, past=model['past_p'])
     prof = model['pitch_profile'].reindex(rp.index)
     model['pitch_fill'] = prof.median().fillna(pd.Series({'球速': 145.0, '速球の割合': 0.5, '曲がる球の割合': 0.25}))
     model['cluster_b'] = _fit_cluster(_batter_cluster_x(rb), nb, '打者')

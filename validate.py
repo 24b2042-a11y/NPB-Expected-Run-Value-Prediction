@@ -61,6 +61,7 @@ POSTSEASON_IDS = core.POSTSEASON_IDS
 ALLSTAR_IDS = core.ALLSTAR_IDS
 
 DEFAULT_C_LIST = [5, 10, 20, 50, 100, 200]
+PAST_DECAY_LIST = [0.25, 0.5, 0.75, 1.0]   # 過去シーズンの重み（1年前の打席を何打席分と数えるか）
 C_LEAGUE = 100   # 全体 wOBA をリーグ平均へ収縮するときの強さ（打席数）
 
 
@@ -278,6 +279,15 @@ def evaluate(y: pd.Series, preds: pd.DataFrame, games: pd.Series, n_boot: int, s
             rows[-1].update({'差_vs打者+投手': rmse - float(np.sqrt(((preds[base2] - y) ** 2).mean())),
                              '差2_95%下限': float(np.percentile(d2, 2.5)),
                              '差2_95%上限': float(np.percentile(d2, 97.5))})
+        # 過去シーズンを足した効果を見るため「今のアプリの式（加法:型:打者+投手+相性）」との対応のある差も出す（2026-12-10）
+        base3 = '加法:型:打者+投手+相性'
+        if base3 in preds.columns and m != base3:
+            b3 = np.sqrt(g_sum[base3].to_numpy()[boot_idx].sum(1) / g_n.to_numpy()[boot_idx].sum(1))
+            d3 = rmse_b - b3
+            rows[-1].update({'差_vsアプリの式': rmse - float(np.sqrt(((preds[base3] - y) ** 2).mean())),
+                             '差3_95%下限': float(np.percentile(d3, 2.5)),
+                             '差3_95%上限': float(np.percentile(d3, 97.5)),
+                             '差3_改善する割合': float((d3 < 0).mean())})
     return pd.DataFrame(rows).sort_values('RMSE').reset_index(drop=True)
 
 
@@ -348,6 +358,12 @@ def run(split: str = 'postseason', test_frac: float = 0.2, woba_source: str = 'p
             '[C_MATCH100]': dict(c_match=100),
             '[C_MATCH1000]': dict(c_match=1000),
         }
+        # 過去シーズン（2023〜2025年）の打席を重み d^(年の差) で足す（2026-12-10）
+        past_path = os.path.join(BASE_DIR, 'data', 'past', 'season_stats.csv')
+        if os.path.exists(past_path):
+            ss = pd.read_csv(past_path, encoding='utf-8-sig', dtype={'NPB選手ID': str, 'スポナビID': str})
+            for dec in PAST_DECAY_LIST:
+                variants[f'[過去d{dec}]'] = dict(past=ss, past_decay=dec)
         for tag, kw in variants.items():
             tm = core.build_type_model(df_train, pl_all, re24, **kw)
             for d in (df_train, df_test):
@@ -388,6 +404,8 @@ def run(split: str = 'postseason', test_frac: float = 0.2, woba_source: str = 'p
     match_rate = float(df_test['batter_key'].isin(known).mean())
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
+    # 結果のファイル名: season-tail でテストの割合が既定（0.2）以外なら割合を付ける（例: season-tail0.9 = 開幕直後で学習）
+    tag = split if (split != 'season-tail' or test_frac == 0.2) else f'{split}{test_frac:g}'
     out = {'学習試合': len(train_ids), 'テスト試合': len(test_ids),
            '学習打席': len(df_train), 'テスト打席': len(df_test),
            'リーグ平均wOBA': lg, 'k': k, '打者の一致率': match_rate, 'wOBA元': woba_source}
@@ -395,21 +413,21 @@ def run(split: str = 'postseason', test_frac: float = 0.2, woba_source: str = 'p
         d = df_test.dropna(subset=['RE', target])
         preds = make_predictions(d, lg, k, target)
         res = evaluate(d[target], preds, d['game_id'], n_boot)
-        res.to_csv(os.path.join(RESULTS_DIR, f'validation_{split}_{target}.csv'),
+        res.to_csv(os.path.join(RESULTS_DIR, f'validation_{tag}_{target}.csv'),
                    index=False, encoding='utf-8-sig')
         best = res[res['モデル'] != 'RE24のみ'].iloc[0]['モデル']
         cal = pd.concat([calibration(d[target], preds['RE24のみ']).assign(モデル='RE24のみ'),
                          calibration(d[target], preds[best]).assign(モデル=best)])
-        cal.to_csv(os.path.join(RESULTS_DIR, f'calibration_{split}_{target}.csv'),
+        cal.to_csv(os.path.join(RESULTS_DIR, f'calibration_{tag}_{target}.csv'),
                    index=False, encoding='utf-8-sig')
         out[target] = res
     pd.DataFrame([{k_: v for k_, v in out.items() if not isinstance(v, pd.DataFrame)}]).to_csv(
-        os.path.join(RESULTS_DIR, f'validation_{split}_summary.csv'), index=False, encoding='utf-8-sig')
+        os.path.join(RESULTS_DIR, f'validation_{tag}_summary.csv'), index=False, encoding='utf-8-sig')
     return out
 
 
 def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, use_ml: bool = False,
-                        bullpen: str = 'season') -> pd.DataFrame:
+                        bullpen: str = 'season', use_past: bool = False) -> pd.DataFrame:
     """
     試合シミュレーション（game_sim.py）の検証。
       モデル（打者・投手の割合、相性、進塁の分布）はレギュラーシーズンで作り、
@@ -428,12 +446,13 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, 
     re24, _ = build_re24(reg)
     pl = pd.read_csv(os.path.join(BASE_DIR, 'data', 'players.csv'), encoding='utf-8-sig',
                      dtype={'選手ID': str, '背番号': str})
-    tm = core.build_type_model(reg, pl, re24)
+    past = load_past_stats() if use_past else None
+    tm = core.build_type_model(reg, pl, re24, past=past)
     sim = game_sim.build_sim_model(reg, pl, tm)
     mlm = None
     if use_ml:   # 1打席の結果の確率を機械学習（ml.py）で出す
         import ml
-        mlm = ml.build_ml_model(reg, pl, re24)
+        mlm = ml.build_ml_model(reg, pl, re24, past=past)
 
     finals = runs.groupby('game_id').apply(_final_score, include_groups=False)
     reg_finals = finals[~finals.index.astype(int).isin(POSTSEASON_IDS | ALLSTAR_IDS)]
@@ -458,7 +477,8 @@ def validate_simulation(n_sims: int = 300, n_regular: int = 200, seed: int = 0, 
                          'brier': (p_home - actual) ** 2, 'brier_基準': (home_rate - actual) ** 2})
     df = pd.DataFrame(rows)
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    df.to_csv(os.path.join(RESULTS_DIR, 'simulation_check' + ('_ml' if use_ml else '') + f'_{bullpen}.csv'),
+    df.to_csv(os.path.join(RESULTS_DIR, 'simulation_check' + ('_ml' if use_ml else '') + f'_{bullpen}'
+                           + ('_past' if use_past else '') + '.csv'),
               index=False, encoding='utf-8-sig')
     return df
 
@@ -483,7 +503,15 @@ def _print(out: dict, top: int) -> None:
         print(show[cols].to_string(index=False, float_format=lambda v: f'{v:.4f}'))
 
 
-def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int = 1000) -> pd.DataFrame:
+def load_past_stats() -> pd.DataFrame | None:
+    """過去シーズンの集計（past_data.py で作る data/past/season_stats.csv）。なければ None"""
+    path = os.path.join(BASE_DIR, 'data', 'past', 'season_stats.csv')
+    return (pd.read_csv(path, encoding='utf-8-sig', dtype={'NPB選手ID': str, 'スポナビID': str})
+            if os.path.exists(path) else None)
+
+
+def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int = 1000,
+                use_past: bool = False) -> pd.DataFrame:
     """
     機械学習（ml.py）の検証。学習データで ml.build_ml_model を作り、テストの打席で比べる。
       log loss: 1打席の結果7種類の確率の当てはまり（小さいほど良い）。リーグ平均・log5・勾配ブースティング
@@ -504,7 +532,8 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
     pl = pd.read_csv(os.path.join(BASE_DIR, 'data', 'players.csv'), encoding='utf-8-sig',
                      dtype={'選手ID': str, '背番号': str})
     tr_runs = runs[runs['game_id'].astype(int).isin(train_ids)]
-    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'])
+    past = load_past_stats() if use_past else None
+    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'], past=past)
     te = ml.prepare_pa(runs[runs['game_id'].astype(int).isin(test_ids)], pl)
     te['dRE'] = runs.loc[te.index, 'dRE']
     te['RE'] = runs.loc[te.index, 'RE']
@@ -519,7 +548,7 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
     probs = {'リーグ平均': np.tile(lg, (len(te), 1)), 'log5（以前のシミュレーション）': l5 / l5.sum(axis=1, keepdims=True),
              '勾配ブースティング（機械学習）': ml.predict_proba_frame(m, te)}
     val = m['value'][te['アウト'].astype(int).to_numpy(), te['ri'].to_numpy()]
-    tm = core.build_type_model(tr_runs, pl, re24)
+    tm = core.build_type_model(tr_runs, pl, re24, past=past)
     tf = core.type_features(te, tm, pl)
     app_dre = (tm['k'] * (tf['tm_打者'] + tf['tm_投手'] + tf['tm_相性'] - tm['lg'])).to_numpy()
 
@@ -544,10 +573,11 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
                      'ΔRE RMSE差': d_dre[0], 'ΔRE 95%下限': d_dre[1], 'ΔRE 95%上限': d_dre[2],
                      'runs_after RMSE差': d_ra[0], 'runs_after 95%下限': d_ra[1], 'runs_after 95%上限': d_ra[2]})
     out = pd.DataFrame(rows)
-    print(f'学習 {m["n_pa"]:,} 打席 / テスト {len(te):,} 打席（{split}）  '
+    print(f'学習 {m["n_pa"]:,} 打席 / テスト {len(te):,} 打席（{split}{"・過去シーズンあり" if use_past else ""}）  '
           f'クラスター 打者 {m["cluster_b"]["k"]}・投手 {m["cluster_p"]["k"]}')
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    out.to_csv(os.path.join(RESULTS_DIR, f'ml_{split}.csv'), index=False, encoding='utf-8-sig')
+    tag = split if (split != 'season-tail' or test_frac == 0.2) else f'{split}{test_frac:g}'
+    out.to_csv(os.path.join(RESULTS_DIR, f'ml_{tag}{"_past" if use_past else ""}.csv'), index=False, encoding='utf-8-sig')
     return out
 
 
@@ -564,12 +594,13 @@ if __name__ == '__main__':
     ap.add_argument('--bullpen', choices=['season', 'short', 'top4'], default='season',
                     help='--sim でポストシーズンの救援の起用: season（接戦の終盤だけ勝ちパターン）/ short（いつも勝ちパターン）')
     ap.add_argument('--ml', action='store_true', help='機械学習（ml.py）の打席結果の予測を検証する')
+    ap.add_argument('--past', action='store_true', help='--ml・--sim で過去シーズン（data/past/season_stats.csv）も使う')
     args = ap.parse_args()
     if args.ml and not args.sim:
-        print(validate_ml(args.split, args.test_frac, min(args.n_boot, 1000)).round(4).to_string(index=False))
+        print(validate_ml(args.split, args.test_frac, min(args.n_boot, 1000), args.past).round(4).to_string(index=False))
         raise SystemExit(0)
     if args.sim:
-        df = validate_simulation(args.n_sims, use_ml=args.ml, bullpen=args.bullpen)
+        df = validate_simulation(args.n_sims, use_ml=args.ml, bullpen=args.bullpen, use_past=args.past)
         for lab, d in df.groupby('区分'):
             pred = (d['予測_away'] + d['予測_home']).mean()
             act = (d['実際_away'] + d['実際_home']).mean()

@@ -30,7 +30,8 @@ import numpy as np
 import pandas as pd
 
 from core import (RUNNER_MAP, add_result_columns, attach_player_info, normalize_player_id,
-                  normalize_team_name, batter_type_label, pitcher_type_label, game_order, FORM_RATE, FORM_SIGN)
+                  normalize_team_name, batter_type_label, pitcher_type_label, game_order, FORM_RATE, FORM_SIGN,
+                  past_event_counts, PAST_DECAY)
 
 EVENTS = ['SO', 'OUT', 'BB', '1B', '2B', '3B', 'HR']
 EVENT_LABEL = {'SO': '三振', 'OUT': '凡退', 'BB': '四死球', '1B': '単打', '2B': '二塁打', '3B': '三塁打', 'HR': '本塁打'}
@@ -85,8 +86,17 @@ def build_sim_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, type
     pitcher_bat = (pa.loc[is_pb, 'ev'].value_counts(normalize=True).reindex(EVENTS).fillna(0).to_numpy()
                    if is_pb.sum() >= 50 else league)
 
+    # 過去シーズン（2023〜2025年）の結果の数を重み付きで足す（type_model に past があるとき。2026-12-10）
+    past = type_model.get('past')
+    past_cnt = {role: (past_event_counts(past, role, EVENTS, league, type_model.get('past_decay', PAST_DECAY))
+                       if past is not None else None) for role in ('打者', '投手')}
+
     def _rates(col, prior_of=None):
-        cnt = pd.crosstab(pa[col], pa['ev']).reindex(columns=EVENTS, fill_value=0)
+        cnt = pd.crosstab(pa[col], pa['ev']).reindex(columns=EVENTS, fill_value=0).astype(float)
+        pc = past_cnt['打者' if col == '打者ID' else '投手']
+        if pc is not None and len(pc):
+            # 今季の打席がある選手だけ（シミュレーションは今季の選手で行う）
+            cnt = cnt + pc.reindex(cnt.index, fill_value=0.0)[EVENTS]
         n = cnt.sum(axis=1).to_numpy()[:, None]
         prior = (np.array([prior_of(i) for i in cnt.index]) if prior_of is not None
                  else np.tile(league, (len(cnt), 1)))

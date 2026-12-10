@@ -11,6 +11,7 @@
 ├── validate.py                    # 検証（シーズンで学習 → ポストシーズンでテスト）
 ├── scraper.py                     # スポナビ PBP スクレイパー（打者ID・対戦投手つき。日程ページから試合ID を収集）
 ├── npb_scraper.py                 # NPB 公式サイトから過去シーズン（2023〜2025年）のプレーバイプレー → data/past/
+├── past_data.py                   # 過去シーズンの選手IDの対応と年×選手の集計 → data/past/id_map.csv, season_stats.csv
 ├── player_scraper.py              # スポナビ選手ページ → 選手マスタ（投打・球速）
 ├── batter_scraper.py              # nf3 打者の対戦相手別・球場別成績
 ├── pitcher_scraper.py             # nf3 投手成績
@@ -244,3 +245,18 @@ python npb_scraper.py --players                 # 出てくる選手の氏名・
 - 本文に得点の表記がないので、アウト・走者の変化とスコアボードから各打席で入った得点を計算して「先 3-2 後」と付ける。
   スコアボードと合わない試合は取得時に ⚠ で表示する
 - 打順はない。間隔は 1.5 秒以上（途中で止めても、もう一度実行すると取得済みの試合は飛ばす）
+
+### 過去シーズンを予測に使う（past_data.py、2026-12-10〜）
+
+```bash
+python npb_scraper.py --season 2023 2024 2025   # 取得（上）
+python npb_scraper.py --players                 # 選手の氏名・投打
+python past_data.py                             # 選手IDの対応と、年 × 選手の集計を作る
+```
+
+- `data/past/id_map.csv`: NPB の選手ID → スポナビの選手ID。氏名（「F.レイエス」「YG安田(安田 悠馬)」などの表記ゆれ・異体字を吸収）、
+  投打、役割（投手/野手）、同名のときは最後の所属球団で対応させる。1対1に決まらない選手は対応させない
+- `data/past/season_stats.csv`: 年 × 役割 × 選手の wOBA の分子・分母と7種類の結果の数。アプリと検証はこの表だけ読む
+- 予測での使い方: 選手の実力（打者 wOBA・投手の被 wOBA・結果の割合）を、今季の打席に過去の打席を足して推定する。
+  過去の打席は 1年前 × 0.5、2年前 × 0.25、3年前 × 0.125 の重み（`core.PAST_DECAY`）で数え、その年のリーグ平均との差で得点環境を補正する
+- 検証: `python validate.py --split season-tail --test-frac 0.9`（開幕直後の86試合で学習）、`--ml --past`、`--sim --past`

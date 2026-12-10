@@ -43,7 +43,7 @@ from core import (
     get_player_career, get_player_current_team, get_team_avg_runs_allowed,
     normalize_name, normalize_team_name, build_season_batting,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
-    woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND,
+    woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND, PAST_DECAY,
 )
 import game_sim
 import ml
@@ -56,6 +56,7 @@ import ml
 # 表記ゆれ（全角/半角、空白、中黒など）で「対戦データ（nf3）はあるのに
 # 実測データが表示されない」という不具合が起きるため。
 from github_sync import (
+    load_csv_from_github,
     load_details_from_github,
     load_batter_csv_from_github,
     load_pitcher_csv_from_github,
@@ -105,6 +106,8 @@ BATTER_CSV = os.path.join(BASE_DIR, 'data', 'all_batters_situational.csv')
 PITCHER_CSV = os.path.join(BASE_DIR, 'data', 'all_pitchers.csv')
 PLAYERS_CSV = os.path.join(BASE_DIR, 'data', 'players.csv')
 GAMES_CSV   = os.path.join(BASE_DIR, 'data', 'games.csv')   # 試合ID → 試合日
+PAST_STATS_PATH = 'data/past/season_stats.csv'   # 過去シーズンの集計（past_data.py で作る）
+PAST_STATS_CSV  = os.path.join(BASE_DIR, *PAST_STATS_PATH.split('/'))
 GAMEDATA_DIR = os.path.join(BASE_DIR, 'data', 'gamedata')
 STATS_DIR = os.path.join(BASE_DIR, 'data', '2023~2025打撃データ')
 CURRENT_SEASON = 2026   # 「今シーズン」として表示する年（nf3 の y=0 = 当年度のデータ）
@@ -169,7 +172,13 @@ def load_model(token: str | None, repo_name: str | None, branch: str | None, cod
     if batter_df is None:
         batter_df = pd.read_csv(BATTER_CSV, encoding='utf-8-sig')
 
-    return build_model_from_dfs(dfs, batter_df, STATS_DIR, df_players, df_games)
+    # 過去シーズン（2023〜2025年）の集計。選手の実力の推定に過去の打席も使う（2026-12-10）
+    past_dtype = {'NPB選手ID': str, 'スポナビID': str}
+    past_stats = (load_csv_from_github(token, repo_name, PAST_STATS_PATH, branch, dtype=past_dtype) if token else None)
+    if past_stats is None and os.path.exists(PAST_STATS_CSV):
+        past_stats = pd.read_csv(PAST_STATS_CSV, encoding='utf-8-sig', dtype=past_dtype)
+
+    return build_model_from_dfs(dfs, batter_df, STATS_DIR, df_players, df_games, past_stats)
 
 
 @st.cache_resource(show_spinner='機械学習のモデルを学習しています（初回のみ 30 秒ほど）...')
@@ -177,7 +186,8 @@ def load_ml_model(_type_model: dict, n_pa: int, code_version: str = CODE_VERSION
     """打席結果を予測する機械学習のモデル（ml.py）。n_pa・code_version が変わったら作り直す"""
     if _type_model is None or 'runs' not in _type_model:
         return None
-    return ml.build_ml_model(_type_model['runs'], _type_model.get('players'), _type_model['re24'])
+    return ml.build_ml_model(_type_model['runs'], _type_model.get('players'), _type_model['re24'],
+                             past=_type_model.get('past'), past_decay=_type_model.get('past_decay', PAST_DECAY))
 
 
 def _ml_hands(type_model: dict) -> dict:
@@ -823,7 +833,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
             return f'{v}' if k != '対戦球団' else f'対{v}'
         cond_txt = '・'.join(_lab(k, v) for k, v in _conds(out, runner).items())
         st.caption(f"この条件（{cond_txt}）での wOBA {_fmt3(cw['wOBA'])}（{cw['打席']} 打席）を、"
-                   f"全体の wOBA（リーグ平均へ寄せた値）{cw['全体']:.3f} へ {C_COND} 打席分寄せて **{cw['w']:.3f}** を使います。"
+                   f"全体の wOBA（2023〜2025年の打席も重み付きで足し、リーグ平均へ寄せた値）{cw['全体']:.3f} へ {C_COND} 打席分寄せて **{cw['w']:.3f}** を使います。"
                    '2026年のデータでは、走者・アウト・得点圏・対戦球団で絞っても予測はほとんど良くなりません'
                    '（打席が少なく偶然の影響が大きいため）。')
 
@@ -869,7 +879,11 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     st.caption(
         f"対戦 wOBA 予測 = 打者 wOBA {res['打者wOBA']:.3f} ＋ 投手補正 {res['投手補正']:+.3f} "
         f"＋ 相性補正 {res['相性補正']:+.3f} = **{res['対戦wOBA予測']:.3f}**　"
-        + ("（打者 wOBA は条件別 wOBA）" if cw else f"（打者 wOBA は一球速報 {res['打者打席']} 打席をリーグ平均へ収縮）")
+        + ("（打者 wOBA は条件別 wOBA）" if cw else
+           f"（打者 wOBA は今季の {res['打者打席']} 打席"
+           + (f"＋2023〜2025年の打席（古い年ほど軽く数えて {res['打者の過去打席']:.0f} 打席分）"
+              if res.get('打者の過去打席', 0) >= 1 else '')
+           + "をリーグ平均へ収縮）")
     )
     if res['基礎RE24'] is not None and res['補正後期待得点'] is not None:
         st.caption(
