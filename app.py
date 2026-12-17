@@ -43,7 +43,7 @@ from core import (
     get_player_career, get_player_current_team, get_team_avg_runs_allowed,
     normalize_name, normalize_team_name, build_season_batting,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
-    woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND, PAST_DECAY,
+    woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND, PAST_DECAY, load_past_runs,
 )
 import game_sim
 import ml
@@ -108,6 +108,7 @@ PLAYERS_CSV = os.path.join(BASE_DIR, 'data', 'players.csv')
 GAMES_CSV   = os.path.join(BASE_DIR, 'data', 'games.csv')   # 試合ID → 試合日
 PAST_STATS_PATH = 'data/past/season_stats.csv'   # 過去シーズンの集計（past_data.py で作る）
 PAST_STATS_CSV  = os.path.join(BASE_DIR, *PAST_STATS_PATH.split('/'))
+PAST_RUNS_CSV   = os.path.join(BASE_DIR, 'data', 'past', 'past_runs.csv.gz')   # 過去シーズンの全打席
 GAMEDATA_DIR = os.path.join(BASE_DIR, 'data', 'gamedata')
 STATS_DIR = os.path.join(BASE_DIR, 'data', '2023~2025打撃データ')
 CURRENT_SEASON = 2026   # 「今シーズン」として表示する年（nf3 の y=0 = 当年度のデータ）
@@ -178,16 +179,19 @@ def load_model(token: str | None, repo_name: str | None, branch: str | None, cod
     if past_stats is None and os.path.exists(PAST_STATS_CSV):
         past_stats = pd.read_csv(PAST_STATS_CSV, encoding='utf-8-sig', dtype=past_dtype)
 
-    return build_model_from_dfs(dfs, batter_df, STATS_DIR, df_players, df_games, past_stats)
+    # 過去シーズンの全打席（RE24・相性・走者の進み方・機械学習の学習データに使う。リポジトリ同梱。2026-12-17）
+    past_runs = load_past_runs(PAST_RUNS_CSV)
+    return build_model_from_dfs(dfs, batter_df, STATS_DIR, df_players, df_games, past_stats, past_runs)
 
 
-@st.cache_resource(show_spinner='機械学習のモデルを学習しています（初回のみ 30 秒ほど）...')
+@st.cache_resource(show_spinner='機械学習のモデルを学習しています（初回のみ 1〜2 分ほど。2023〜2026年の約26万打席）...')
 def load_ml_model(_type_model: dict, n_pa: int, code_version: str = CODE_VERSION):
     """打席結果を予測する機械学習のモデル（ml.py）。n_pa・code_version が変わったら作り直す"""
     if _type_model is None or 'runs' not in _type_model:
         return None
     return ml.build_ml_model(_type_model['runs'], _type_model.get('players'), _type_model['re24'],
-                             past=_type_model.get('past'), past_decay=_type_model.get('past_decay', PAST_DECAY))
+                             past=_type_model.get('past'), past_decay=_type_model.get('past_decay', PAST_DECAY),
+                             past_runs=_type_model.get('past_runs'))
 
 
 def _ml_hands(type_model: dict) -> dict:
@@ -956,6 +960,8 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
 
     # ---- RE24 ヒートマップ ----
     st.subheader('🗺 RE24 行列')
+    st.caption('2026年と2023〜2025年のレギュラーシーズンの打席から計算（過去の年ほど軽く数える: 2025年 × 0.5、2024年 × 0.25、'
+               '2023年 × 0.125）。サンプル数は重みを掛ける前の打席数')
     hl_runner = runner if runner != '走者なし' else ''
     st.plotly_chart(plot_re24_heatmap(re24, out, hl_runner), width='stretch')
     with st.expander('各マスのサンプル数'):

@@ -26,12 +26,14 @@ game_sim.py — スタメンと先発投手から1試合をシミュレーショ
 計算は core.py の一球速報の処理（calc_runs_after, add_result_columns, attach_player_info）と、
 相性モデル（build_type_model）のタイプ判定を使う。
 """
+import re
+
 import numpy as np
 import pandas as pd
 
 from core import (RUNNER_MAP, add_result_columns, attach_player_info, normalize_player_id,
                   normalize_team_name, batter_type_label, pitcher_type_label, game_order, FORM_RATE, FORM_SIGN,
-                  past_event_counts, PAST_DECAY)
+                  past_event_counts, year_weights, PAST_DECAY)
 
 EVENTS = ['SO', 'OUT', 'BB', '1B', '2B', '3B', 'HR']
 EVENT_LABEL = {'SO': '三振', 'OUT': '凡退', 'BB': '四死球', '1B': '単打', '2B': '二塁打', '3B': '三塁打', 'HR': '本塁打'}
@@ -57,6 +59,12 @@ DEFAULT_SP_BF = 24   # 先発の記録がない投手の対戦打者数（2026�
 # ============================================================
 # モデルを作る（レギュラーシーズンの一球速報から）
 # ============================================================
+def _half_order(inning) -> int:
+    """'5回裏' → 11（試合の中での半イニングの順番）"""
+    m = re.search(r'(\d+)', str(inning))
+    return (int(m.group(1)) if m else 0) * 2 + (1 if '裏' in str(inning) else 0)
+
+
 def build_sim_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, type_model: dict) -> dict:
     """
     df_runs: calc_runs_after の出力（レギュラーシーズンのみ）
@@ -107,39 +115,60 @@ def build_sim_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, type
                                                   else league)
     pit_rates, pit_n = _rates('投手ID')
 
+    # --- 過去シーズンの打席（相性の倍率・走者の進み方に使う。重み = 過去の重み^(年の差)。2026-12-17）---
+    past_runs = type_model.get('past_runs')
+    d['_w'] = 1.0
+    d['_last_half'] = False
+    dp = None
+    if past_runs is not None and not past_runs.empty:
+        dp = attach_player_info(add_result_columns(past_runs), df_players)
+        dp['ev'] = dp['結果'].map(EVENT_OF_CODE)
+        dp['bases'] = dp['ランナー'].fillna('').map(RUNNER_MAP).fillna(0).astype(int).map(BASES_OF_RUNNER)
+        dp['_w'] = year_weights(dp, type_model.get('past_decay', PAST_DECAY)).to_numpy()
+        # NPB の速報には「3アウト」の表記がない。半イニングの最後の行は3アウト目（試合の最後の半イニングはサヨナラがあるので除く）
+        half = dp['イニング'].map(lambda x: _half_order(x))
+        dp['_last_half'] = half == half.groupby(dp['game_id']).transform('max')
+
     # --- 相性（タイプ × タイプ × 結果）の倍率 ---
     b, p = type_model['batters'], type_model['pitchers']
-    pa['bt'] = batter_type_label(pa['打者_打席'], pa['打者ID'].map(b['長打型']))
-    pa['pt'] = pitcher_type_label(pa['投手_腕'], pa['投手ID'].map(p['速球派']))
-    br = bat_rates.reindex(pa['打者ID']).to_numpy()
-    pr = pit_rates.reindex(pa['投手ID']).to_numpy()
+    pm = pa.assign(_w=1.0) if dp is None else pd.concat([pa.assign(_w=1.0), dp[dp['ev'].notna()]], ignore_index=True)
+    pm['bt'] = batter_type_label(pm['打者_打席'], pm['打者ID'].map(b['長打型']))
+    pm['pt'] = pitcher_type_label(pm['投手_腕'], pm['投手ID'].map(p['速球派']))
+    br = bat_rates.reindex(pm['打者ID']).to_numpy()
+    pr = pit_rates.reindex(pm['投手ID']).to_numpy()
     raw = br * pr / league
     expv = raw / raw.sum(axis=1, keepdims=True)
-    obs = pd.get_dummies(pa['ev']).reindex(columns=EVENTS, fill_value=0).to_numpy().astype(float)
-    keep = pa['bt'].notna().to_numpy() & pa['pt'].notna().to_numpy() & ~np.isnan(expv).any(axis=1)
-    cells = pd.DataFrame({'bt': pa['bt'].to_numpy()[keep], 'pt': pa['pt'].to_numpy()[keep]})
+    wv = pm['_w'].to_numpy()[:, None]
+    obs = pd.get_dummies(pm['ev']).reindex(columns=EVENTS, fill_value=0).to_numpy().astype(float) * wv
+    expv = expv * wv
+    keep = pm['bt'].notna().to_numpy() & pm['pt'].notna().to_numpy() & ~np.isnan(expv).any(axis=1)
+    cells = pd.DataFrame({'bt': pm['bt'].to_numpy()[keep], 'pt': pm['pt'].to_numpy()[keep]})
     type_mult = {}
     for (bt, pt), idx in cells.groupby(['bt', 'pt']).groups.items():
         o = obs[keep][idx].sum(axis=0)
         e = expv[keep][idx].sum(axis=0)
         type_mult[(bt, pt)] = (o + K_TYPE) / (e + K_TYPE)
 
-    # --- 走者・アウトの進み方（経験分布）---
-    grp = d.groupby(['game_id', 'イニング'], sort=False)
-    d['next_out'] = grp['アウト'].shift(-1)
-    d['next_bases'] = grp['bases'].shift(-1)
-    d['next_runs'] = grp['runs_after'].shift(-1)
-    is_last = d['next_out'].isna()
-    ended = d['本文'].fillna('').str.contains('3アウト')
-    d.loc[is_last, 'next_out'] = 3
-    d.loc[is_last, 'next_bases'] = 0
-    d.loc[is_last, 'next_runs'] = 0
-    d['runs_play'] = d['runs_after'] - d['next_runs']
-    t = d[d['ev'].notna() & (~is_last | ended)]
+    # --- 走者・アウトの進み方（経験分布。過去シーズンも重み付きで数える）---
+    cols = ['game_id', 'イニング', 'アウト', 'bases', 'runs_after', 'ev', '本文', '_w', '_last_half']
+    dt = d[cols] if dp is None else pd.concat([d[cols], dp[cols]], ignore_index=True)
+    grp = dt.groupby(['game_id', 'イニング'], sort=False)
+    dt = dt.assign(next_out=grp['アウト'].shift(-1), next_bases=grp['bases'].shift(-1),
+                   next_runs=grp['runs_after'].shift(-1))
+    is_last = dt['next_out'].isna()
+    ended = dt['本文'].fillna('').str.contains('3アウト')
+    if dp is not None:   # 過去シーズン: 半イニングの最後の行は3アウト目（試合の最後の半イニングを除く）
+        ended |= dt['game_id'].isin(set(dp['game_id'])) & ~dt['_last_half']
+    dt.loc[is_last, 'next_out'] = 3
+    dt.loc[is_last, 'next_bases'] = 0
+    dt.loc[is_last, 'next_runs'] = 0
+    dt['runs_play'] = dt['runs_after'] - dt['next_runs']
+    d['runs_play'] = dt['runs_play'].iloc[:len(d)].to_numpy()   # 今季の打席（先頭 len(d) 行）。救援の場面分けに使う
+    t = dt[dt['ev'].notna() & (~is_last | ended)]
     trans = {}
     for (o, bs, ev), g in t.groupby(['アウト', 'bases', 'ev']):
-        c = g.groupby(['next_out', 'next_bases', 'runs_play']).size()
-        if c.sum() >= MIN_TRANS:
+        c = g.groupby(['next_out', 'next_bases', 'runs_play'])['_w'].sum()
+        if len(g) >= MIN_TRANS:
             keys = np.array([[int(a), int(bb), int(r)] for a, bb, r in c.index])
             prob = c.to_numpy() / c.sum()
             trans[(int(o), int(bs), ev)] = (keys, np.cumsum(prob))

@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from core import (RUNNER_LABEL, RUNNER_MAP, add_result_columns, attach_player_info, normalize_player_id,
-                  fastball_velocity, FORM_RATE, FORM_SIGN, past_event_counts, PAST_DECAY)
+                  fastball_velocity, FORM_RATE, FORM_SIGN, past_event_counts, year_weights, PAST_DECAY)
 
 EVENTS = ['SO', 'OUT', 'BB', '1B', '2B', '3B', 'HR']
 EVENT_LABEL = {'SO': '三振', 'OUT': '凡退', 'BB': '四死球', '1B': '単打', '2B': '二塁打', '3B': '三塁打', 'HR': '本塁打'}
@@ -236,12 +236,15 @@ def _context_features(t: pd.DataFrame) -> pd.DataFrame:
 # ============================================================
 def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24: pd.DataFrame,
                    dre: pd.Series | None = None, past: pd.DataFrame | None = None,
-                   past_decay: float = PAST_DECAY) -> dict:
+                   past_decay: float = PAST_DECAY, past_runs: pd.DataFrame | None = None) -> dict:
     """
     df_runs: calc_runs_after の出力（学習に使う試合。アプリではレギュラーシーズン全試合）
     re24: 同じ試合の RE24（期待得点の基準と ΔRE の計算に使う）
     dre: 打席ごとの ΔRE（validate.add_targets の dRE。None ならここで計算する）
     past: 過去シーズンの集計（past_data.py の season_stats.csv）。選手の割合に過去の打席を重み past_decay^(年の差) で足す
+    past_runs: 過去シーズンの全打席（past_data.py の past_runs.csv.gz）。学習データに重み past_decay^(年の差) で加える（2026-12-17）。
+               過去の打席の特徴量（選手の割合）は、その年を除いた打席（今季＋ほかの過去の年）から計算する（その打席自身を使わない）。
+               re24 は過去を含めたものを渡す
     """
     from sklearn.ensemble import HistGradientBoostingClassifier
 
@@ -267,17 +270,38 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
     fold = d['gid'].map(fold_of)
     parts = [_player_features(d[fold == f], d[fold != f], lg, model) for f in range(N_FOLDS)]
     X = pd.concat([pd.concat(parts).loc[d.index], _context_features(d)], axis=1)
-    clf = HistGradientBoostingClassifier(**GB_PARAMS).fit(X, d['y'])
+    y, sw = d['y'], pd.Series(1.0, index=d.index)
+    d['_w'] = 1.0
+    pool, n_past = d, 0
+    if past_runs is not None and not past_runs.empty:
+        dp = prepare_pa(past_runs, df_players)
+        dp['dRE'] = _delta_re(past_runs, re24).reindex(dp.index)
+        dp['_w'] = year_weights(dp, past_decay)
+        xs = []
+        for yr, t in dp.groupby('年'):
+            # その年の打席は、その年を除いた過去の集計で特徴量を作る（打席自身の結果が特徴量に入らないように）
+            st_y = past[past['年'] != yr] if past is not None else None
+            m_y = dict(model, past_b=past_event_counts(st_y, '打者', EVENTS, lg, past_decay) if st_y is not None else None,
+                       past_p=past_event_counts(st_y, '投手', EVENTS, lg, past_decay) if st_y is not None else None)
+            xs.append(pd.concat([_player_features(t, d, lg, m_y), _context_features(t)], axis=1))
+        Xp = pd.concat(xs).loc[dp.index][X.columns]
+        X = pd.concat([X, Xp], ignore_index=True)
+        y = pd.concat([y, dp['y']], ignore_index=True)
+        sw = pd.concat([sw, dp['_w']], ignore_index=True)
+        pool, n_past = pd.concat([d, dp], ignore_index=True), len(dp)
+    clf = HistGradientBoostingClassifier(**GB_PARAMS).fit(X, y, sample_weight=sw)
 
-    # 状況 × 結果 の平均 ΔRE（なければ結果だけの平均）
-    v = d.groupby(['アウト', 'ri', 'ev'])['dRE'].mean()
-    v_ev = d.groupby('ev')['dRE'].mean()
+    # 状況 × 結果 の平均 ΔRE（なければ結果だけの平均。過去シーズンは重み付き）
+    pv = pool.dropna(subset=['dRE']).assign(_wd=lambda x: x['_w'] * x['dRE'])
+    g3 = pv.groupby(['アウト', 'ri', 'ev'])
+    v = g3['_wd'].sum() / g3['_w'].sum()
+    v_ev = pv.groupby('ev')['_wd'].sum() / pv.groupby('ev')['_w'].sum()
     value = np.array([[[v.get((o, r, e), v_ev.get(e, 0.0)) for e in EVENTS] for r in range(8)] for o in range(3)])
 
     model.update({'clf': clf, 'columns': list(X.columns), 'value': value, 're24': re24,
                   'rates': {'b': (rb, nb), 'p': (rp, npp)},
                   'cluster_b_of': _assign(model, rb, 'b'), 'cluster_p_of': _assign(model, rp, 'p'),
-                  'n_pa': len(d)})
+                  'n_pa': len(d), 'n_pa_past': n_past})
     return model
 
 

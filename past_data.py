@@ -5,8 +5,11 @@ past_data.py — 過去シーズン（2023〜2025年、NPB 公式のプレーバ
 
 id_map.csv       : NPB の選手ID（8桁）→ スポナビの選手ID（2026年の選手）。氏名・投打・球団で対応させる
 season_stats.csv : 年 × 役割（打者/投手）× 選手 のレギュラーシーズンの打席結果の数
-                   （wOBA の分子・分母、7種類の結果）。役割「リーグ」の行はその年のリーグ全体。
-                   アプリ・検証はこの小さな表だけを読む（試合ごとの CSV 約2,600個は読まない）
+                   （wOBA の分子・分母、7種類の結果）。役割「リーグ」の行はその年のリーグ全体。選手の実力の推定に使う
+past_runs.csv.gz : 過去シーズンのレギュラーシーズンの全打席（イニング残り得点 runs_after つき、2026-12-17）。
+                   選手ID はスポナビの ID に置き換え、対応しない選手は 'N' + NPB の ID。
+                   RE24・係数 k・相性・走者の進み方・機械学習の学習データに使う
+アプリ・検証はこの2つの表だけを読む（試合ごとの CSV 約2,600個は読まない）
 
 対応のさせ方（スポナビは登録名「レイエス」、NPB は「F.レイエス」「YG安田(安田 悠馬)」のような表記）
   1. NPB の表記から「頭文字.」と括弧を外した名前の候補を作り、空白・中黒を除いて比べる（髙→高 などの異体字もそろえる）
@@ -30,6 +33,9 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PAST_DIR = os.path.join(ROOT, 'data', 'past')
 ID_MAP_CSV = os.path.join(PAST_DIR, 'id_map.csv')
 SEASON_STATS_CSV = os.path.join(PAST_DIR, 'season_stats.csv')
+PAST_RUNS_CSV = os.path.join(PAST_DIR, 'past_runs.csv.gz')
+PAST_RUNS_COLS = ['game_id', '年', '日付', 'イニング', '打席順', 'アウト', 'ランナー', '選手名', '打者ID', '投手名', '投手ID',
+                  '本文', 'runs_after', 'home_team_raw', 'away_team_raw']
 PLAYERS_NPB_CSV = os.path.join(PAST_DIR, 'players_npb.csv')
 PLAYERS_SPONAVI_CSV = os.path.join(ROOT, 'data', 'players.csv')
 
@@ -75,8 +81,9 @@ def load_season(year: int, regular_only: bool = True) -> pd.DataFrame:
         d['away_team_raw'] = games.at[gid, 'ビジター']
         d['日付'] = games.at[gid, '日付']
         dfs.append(d)
-    df = core.add_result_columns(core.concat_details(dfs))
+    df = core.add_result_columns(core.calc_runs_after(core.concat_details(dfs)))
     df['年'] = year
+    df['日付'] = df['game_id'].map(games['日付'])
     top = df['攻撃'].eq('away')
     df['打者球団'] = df['away_team_raw'].where(top, df['home_team_raw']).map(core.normalize_team_name)
     df['投手球団'] = df['home_team_raw'].where(top, df['away_team_raw']).map(core.normalize_team_name)
@@ -161,21 +168,33 @@ def season_stats(past: pd.DataFrame, id_map: pd.DataFrame) -> pd.DataFrame:
     return out[cols].sort_values(['年', '役割', 'NPB選手ID']).reset_index(drop=True)
 
 
-def build(years: list[int] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+def past_runs_table(past: pd.DataFrame, id_map: pd.DataFrame) -> pd.DataFrame:
+    """過去シーズンの全打席（学習データ用）。選手ID をスポナビの ID に置き換え、対応しない選手は 'N' + NPB の ID"""
+    to_sp = dict(zip(id_map['NPB選手ID'], id_map['スポナビID']))
+    d = past.copy()
+    for c in ('打者ID', '投手ID'):
+        d[c] = d[c].map(lambda v: to_sp.get(v, f'N{v}') if isinstance(v, str) and v else None)
+    d['本文'] = d['本文'].str.replace(r'\s*先 \d+-\d+ 後$', '', regex=True)   # 得点の表記は runs_after に入れたので消す
+    return d[PAST_RUNS_COLS].reset_index(drop=True)
+
+
+def build(years: list[int] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     years = years or past_years()
     past = pd.concat([load_season(y) for y in years], ignore_index=True)
     id_map = build_id_map(past)
     stats = season_stats(past, id_map)
-    return id_map, stats
+    return id_map, stats, past_runs_table(past, id_map)
 
 
 if __name__ == '__main__':
     years = [int(a) for a in sys.argv[1:]] or past_years()
     if not years:
         raise SystemExit('data/past に過去シーズンがありません。先に python npb_scraper.py --season 2025 などを実行してください')
-    id_map, stats = build(years)
+    id_map, stats, runs = build(years)
     id_map.to_csv(ID_MAP_CSV, index=False, encoding='utf-8-sig', lineterminator='\n')
     stats.to_csv(SEASON_STATS_CSV, index=False, encoding='utf-8-sig', lineterminator='\n')
+    runs.to_csv(PAST_RUNS_CSV, index=False, encoding='utf-8-sig', lineterminator='\n', compression='gzip')
+    print(f'保存: {PAST_RUNS_CSV}（{len(runs):,} 打席）')
     sp_n = stats[stats['役割'] != 'リーグ']
     print(f'{years}: 選手の対応 {len(id_map)} 人 → {ID_MAP_CSV}')
     for role in ('打者', '投手'):

@@ -260,3 +260,7 @@ python past_data.py                             # 選手IDの対応と、年 × 
 - 予測での使い方: 選手の実力（打者 wOBA・投手の被 wOBA・結果の割合）を、今季の打席に過去の打席を足して推定する。
   過去の打席は 1年前 × 0.5、2年前 × 0.25、3年前 × 0.125 の重み（`core.PAST_DECAY`）で数え、その年のリーグ平均との差で得点環境を補正する
 - 検証: `python validate.py --split season-tail --test-frac 0.9`（開幕直後の86試合で学習）、`--ml --past`、`--sim --past`
+- `data/past/past_runs.csv.gz`（2026-12-17〜）: 過去シーズンの全打席（約19万、イニング残り得点つき。選手ID はスポナビの ID、対応しない選手は `N` + NPB の ID）。
+  RE24・係数 k・相性・走者の進み方（シミュレーション）・機械学習の学習データに、同じ重み（1年前 × 0.5 …）で加える。
+  先発・救援の起用、調子、条件別 wOBA、チームの成績は今季だけで計算する
+- 検証: `python validate.py --ml --past-games`、`--sim --past-games`。`validate.py` の通常の実行でも「[過去d0.5+過去の試合]」を比べる

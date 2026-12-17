@@ -372,21 +372,24 @@ def attach_player_info(df_runs: pd.DataFrame, df_players: pd.DataFrame | None) -
 # ============================================================
 # Step 3: RE24 行列を集計
 # ============================================================
-def build_re24(df_runs: pd.DataFrame):
-    df = df_runs.copy()
-    df['runner_idx'] = df['ランナー'].map(RUNNER_MAP).fillna(0).astype(int)
+def build_re24(df_runs: pd.DataFrame, weights: pd.Series | None = None):
+    """
+    アウト × 走者の 24 場面ごとの runs_after の平均（RE24）と打席数。
+    weights（打席ごとの重み。過去シーズンの打席を軽く数えるときに使う。year_weights）を渡すと重み付き平均
+    （2026-12-17 に行ごとのループをやめて列の計算に書き直した。重みなしの結果は以前と同じ）
+    """
+    o = pd.to_numeric(df_runs['アウト'], errors='coerce').fillna(-1).astype(int).to_numpy()
+    r = df_runs['ランナー'].map(RUNNER_MAP).fillna(0).astype(int).to_numpy()
+    w = np.ones(len(df_runs)) if weights is None else np.asarray(weights, dtype=float)
+    y = pd.to_numeric(df_runs['runs_after'], errors='coerce').fillna(0).to_numpy()
+    ok = (o >= 0) & (o <= 2) & (r >= 0) & (r <= 7)
+    cell = o[ok] * 8 + r[ok]
+    re24 = np.bincount(cell, weights=w[ok] * y[ok], minlength=24).reshape(3, 8)
+    wsum = np.bincount(cell, weights=w[ok], minlength=24).reshape(3, 8)
+    counts = np.bincount(cell, minlength=24).reshape(3, 8).astype(int)
 
-    re24   = np.zeros((3, 8))
-    counts = np.zeros((3, 8), dtype=int)
-
-    for _, row in df.iterrows():
-        o, r = int(row['アウト']), int(row['runner_idx'])
-        if 0 <= o <= 2 and 0 <= r <= 7:
-            re24[o, r]   += row['runs_after']
-            counts[o, r] += 1
-
-    with np.errstate(invalid='ignore'):
-        re24_avg = np.where(counts >= 5, re24 / np.maximum(counts, 1), np.nan)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        re24_avg = np.where(counts >= 5, re24 / np.where(wsum > 0, wsum, 1), np.nan)
 
     df_re24 = pd.DataFrame(
         re24_avg,
@@ -726,7 +729,7 @@ def get_player_current_team(df_stats: pd.DataFrame, batter_name: str) -> str | N
 # ============================================================
 def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats_dir: str | None = None,
                          df_players: pd.DataFrame | None = None, df_games: pd.DataFrame | None = None,
-                         past_stats: pd.DataFrame | None = None):
+                         past_stats: pd.DataFrame | None = None, past_runs: pd.DataFrame | None = None):
     """
     dfs: GitHub から読み込んだ _details.csv の DataFrame リスト
     batter_df: 対戦相手別・球場別打撃成績（all_batters_situational.csv 相当）の DataFrame
@@ -734,6 +737,8 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
     df_players: 選手マスタ（data/players.csv）
     df_games: 試合日（data/games.csv）。「直近の試合」などを試合日の順に並べるのに使う
     past_stats: 過去シーズンの集計（data/past/season_stats.csv）。選手の実力の推定に過去の打席も使う
+    past_runs: 過去シーズンの全打席（data/past/past_runs.csv.gz）。RE24・係数 k・相性・走者の進み方・機械学習の学習データに使う
+               （重み PAST_DECAY^(年の差)。今季だけのもの: 先発・救援の起用、調子、条件別 wOBA、チームの成績）
     """
     # 調子の判定はポストシーズンも含めた直近の試合で行う（オールスターだけ除く）
     dfs_recent = [d for d in dfs if 'game_id' in d.columns and len(d)
@@ -745,13 +750,17 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
         # calc_runs_after は時間がかかるので、ポストシーズンも含めて1回だけ計算し、レギュラーシーズン分を取り出す
         runs_recent = attach_game_dates(calc_runs_after(concat_details(dfs_recent)), df_games)
         df_runs  = runs_recent[runs_recent['game_id'].map(is_regular_season)].reset_index(drop=True)
-        re24, counts = build_re24(df_runs)
+        re24_now, counts = build_re24(df_runs)
+        re24 = re24_now
+        if past_runs is not None and not past_runs.empty:   # RE24 は過去シーズンも重み付きで数える（2026-12-17）
+            pooled = pool_runs(df_runs, past_runs)
+            re24, counts = build_re24(pooled, year_weights(pooled))
         df_team_runs = build_team_game_runs(df_runs)
         df_team_batting_stats  = build_team_batting_stats(df_runs)
         df_situational_stats   = build_situational_stats(df_runs)
         n_pa     = len(all_df)
         # 打者タイプ × 投手タイプの相性モデル（打者ID・投手ID の列がある新形式のデータのときだけ）
-        type_model = (build_type_model(df_runs, df_players, re24, past=past_stats)
+        type_model = (build_type_model(df_runs, df_players, re24, past=past_stats, past_runs=past_runs)
                       if {'打者ID', '投手ID'}.issubset(df_runs.columns) and df_runs['投手ID'].notna().any()
                       else None)
         if type_model is not None:
@@ -760,10 +769,11 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
             type_model['form'] = build_form_table(runs_recent, type_model)
             type_model['sim'] = build_sim_model(df_runs, df_players, type_model)
             # wOBA の係数の算出結果（表示用）と、条件別 wOBA 用の打席の表
-            type_model['woba_weights'] = compute_woba_weights(df_runs, re24)
+            type_model['woba_weights'] = compute_woba_weights(df_runs, re24_now)
             type_model['pa'] = build_pa_table(runs_recent, df_players, type_model)
             # 機械学習のモデル（ml.py）はアプリで別にキャッシュして作るので、材料だけ持たせておく
             type_model['runs'], type_model['re24'], type_model['players'] = df_runs, re24, df_players
+            type_model['re24_now'] = re24_now   # 今季だけの RE24（比較の表示用）
     else:
         re24 = pd.DataFrame(
             np.full((3, 8), np.nan),
@@ -856,6 +866,32 @@ def past_event_counts(season_stats: pd.DataFrame | None, role: str, events: list
     wt = (decay ** (year_now - x['年'].to_numpy()))[:, None]
     out = pd.DataFrame(adj * wt, columns=events, index=x['スポナビID'].map(normalize_player_id).to_numpy())
     return out.groupby(level=0).sum()
+
+
+def year_weights(df: pd.DataFrame, decay: float = PAST_DECAY, year_now: int = SEASON_NOW) -> pd.Series:
+    """打席ごとの重み: 列「年」があれば decay^(今シーズン − 年)、なければ（今シーズンの打席）1"""
+    if '年' not in df.columns:
+        return pd.Series(1.0, index=df.index)
+    yr = pd.to_numeric(df['年'], errors='coerce').fillna(year_now)
+    return pd.Series(np.power(float(decay), (year_now - yr).clip(lower=0)), index=df.index)
+
+
+def load_past_runs(path: str) -> pd.DataFrame | None:
+    """過去シーズンの全打席（past_data.py の past_runs.csv.gz）。なければ None"""
+    if not os.path.exists(path):
+        return None
+    return pd.read_csv(path, encoding='utf-8-sig', dtype={'game_id': str, '打者ID': str, '投手ID': str, 'ランナー': str})
+
+
+def pool_runs(df_runs: pd.DataFrame, past_runs: pd.DataFrame | None) -> pd.DataFrame:
+    """今シーズンの打席と過去シーズンの打席をつなぐ（列「年」で区別。今シーズンは SEASON_NOW）"""
+    now = df_runs.copy()
+    now['年'] = SEASON_NOW
+    if past_runs is None or past_runs.empty:
+        return now
+    pr = past_runs.copy()
+    pr['ランナー'] = pr['ランナー'].fillna('')
+    return pd.concat([now, pr], ignore_index=True)
 MIN_PA_FOR_THRESHOLD = 100   # タイプの境目（中央値）を決めるときに使う最低打席数・対戦打者数
 
 # 一球速報の打席結果コード → wOBA の分子の重み
@@ -909,7 +945,7 @@ def _zscore(s: pd.Series, ref: pd.Series) -> pd.Series:
 def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24: pd.DataFrame,
                      c_bat: float = C_BAT, c_pit: float = C_PIT, c_match: float = C_MATCH,
                      use_style: bool = True, past: pd.DataFrame | None = None,
-                     past_decay: float = PAST_DECAY) -> dict:
+                     past_decay: float = PAST_DECAY, past_runs: pd.DataFrame | None = None) -> dict:
     """
     打席データ（calc_runs_after の出力。レギュラーシーズンのみを渡す）から相性モデルを作る。
 
@@ -924,6 +960,8 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
     use_style=False にすると長打型/巧打型・速球派/技巧派を使わず、左右だけの相性になる（検証の比較用）
     past（past_data.py の season_stats.csv）を渡すと、過去シーズンの打席も重み past_decay^(年の差) で数えて
     打者 wOBA・投手の被 wOBA を推定する（過去の打席がない選手は今季の打席だけ）
+    past_runs（past_data.py の past_runs.csv.gz）を渡すと、相性と係数 k を過去シーズンの打席も重み past_decay^(年の差) で
+    足して計算する（期待値はその年のリーグ平均で補正）。re24 も過去を含めたもの（build_re24 の重み付き）を渡す
     """
     df = add_woba_columns(add_result_columns(df_runs))
     df = attach_player_info(df, df_players)
@@ -1005,23 +1043,42 @@ def build_type_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re2
     df['投手タイプ'] = pitcher_type_label(df['投手_腕'], df['投手ID'].map(p['速球派']))
     exp = df['打者ID'].map(b['w']) + df['投手ID'].map(p['w']) - lg
     df['resid'] = df['woba_num'] - df['woba_den'] * exp
-    g = df.dropna(subset=['打者タイプ', '投手タイプ']).groupby(['打者タイプ', '投手タイプ'])
-    cell = g['resid'].sum() / (g['woba_den'].sum() + c_match)
+    df['_w'] = 1.0
+    df['_lg'] = lg
+    pool = df
+    if past_runs is not None and not past_runs.empty:
+        # 過去シーズンの打席（2026-12-17）。タイプは今季の分類（長打型・速球派）を使い、今季に出ていない選手の打席は使わない。
+        # 期待値 = 打者wOBA + 投手補正 + (その年のリーグ平均 − 今季のリーグ平均)、重み = past_decay^(年の差)
+        px = attach_player_info(add_woba_columns(add_result_columns(past_runs)), df_players)
+        px = px[px['打者ID'].notna() & px['投手ID'].notna()].copy()
+        lg_y = px.groupby('年')['woba_num'].sum() / px.groupby('年')['woba_den'].sum()
+        px['_lg'] = px['年'].map(lg_y)
+        px['_w'] = year_weights(px, past_decay)
+        px['打者タイプ'] = batter_type_label(px['打者_打席'], px['打者ID'].map(b['長打型']))
+        px['投手タイプ'] = pitcher_type_label(px['投手_腕'], px['投手ID'].map(p['速球派']))
+        exp_p = px['打者ID'].map(b['w']) + px['投手ID'].map(p['w']) - lg + (px['_lg'] - lg)
+        px['resid'] = px['woba_num'] - px['woba_den'] * exp_p
+        pool = pd.concat([df, px], ignore_index=True)
+    pm = pool.dropna(subset=['打者タイプ', '投手タイプ', 'resid']).copy()
+    pm['_wr'], pm['_wd'] = pm['_w'] * pm['resid'], pm['_w'] * pm['woba_den']
+    g = pm.groupby(['打者タイプ', '投手タイプ'])
+    cell = g['_wr'].sum() / (g['_wd'].sum() + c_match)
     matchup = cell.unstack().reindex(index=BATTER_TYPES, columns=PITCHER_TYPES).fillna(0.0)
-    matchup_n = g['woba_den'].sum().unstack().reindex(index=BATTER_TYPES, columns=PITCHER_TYPES).fillna(0).astype(int)
+    matchup_n = g['_wd'].sum().unstack().reindex(index=BATTER_TYPES, columns=PITCHER_TYPES).fillna(0).round().astype(int)
 
     # --- 係数 k: 打席ごとの「wOBA の値 − lg」と ΔRE の関係（切片なし回帰）---
     #   収縮後の打者 wOBA に回帰すると、学習データ自身への当てはまりで k が大きく出すぎる（約1.2）ため、
     #   打席の結果そのもの（四球なら 0.70 − lg、凡退なら 0 − lg …）に回帰して「wOBA 1点 = 何点」を求める
-    k = _fit_k(df, re24, df['woba_num'] - lg * df['woba_den'])
+    k = _fit_k(pool, re24, pool['woba_num'] - pool['_lg'] * pool['woba_den'], pool['_w'])
 
     return {'lg': lg, 'k': k, 'batters': b, 'pitchers': p, 'matchup': matchup, 'matchup_n': matchup_n,
             'use_style': use_style,
             'params': {'C_BAT': c_bat, 'C_PIT': c_pit, 'C_MATCH': c_match,
                        'ISO境目': float(iso_cut), 'lg_ISO': float(lg_iso), 'lg_K%': float(lg_k),
                        '投手の打撃wOBA': lg_pb,
-                       '過去の重み': past_decay if past is not None else 0.0},
-            'past': past, 'past_decay': past_decay}
+                       '過去の重み': past_decay if past is not None else 0.0,
+                       '過去の試合の打席': int(len(pool) - len(df))},
+            'past': past, 'past_decay': past_decay, 'past_runs': past_runs}
 
 
 BATTER_TYPES  = ['右打・長打型', '右打・巧打型', '左打・長打型', '左打・巧打型']
@@ -1044,10 +1101,11 @@ def pitcher_type_label(arm, fast) -> pd.Series:
     return lab
 
 
-def _fit_k(df: pd.DataFrame, re24: pd.DataFrame, x: pd.Series) -> float:
-    """ΔRE = RE(次の打席) − RE(この打席) + この打席の得点 を x に回帰した係数（切片なし）"""
+def _fit_k(df: pd.DataFrame, re24: pd.DataFrame, x: pd.Series, w: pd.Series | None = None) -> float:
+    """ΔRE = RE(次の打席) − RE(この打席) + この打席の得点 を x に回帰した係数（切片なし。w は打席ごとの重み）"""
     d = df.copy()
     d['x'] = x
+    d['w'] = 1.0 if w is None else w
     d['runner_idx'] = d['ランナー'].fillna('').map(RUNNER_MAP).fillna(0).astype(int)
     arr = re24.values
     d['RE'] = [arr[o, r] if 0 <= o <= 2 else np.nan for o, r in zip(d['アウト'].astype(int), d['runner_idx'])]
@@ -1055,8 +1113,8 @@ def _fit_k(df: pd.DataFrame, re24: pd.DataFrame, x: pd.Series) -> float:
     nxt_re, nxt_runs = grp['RE'].shift(-1), grp['runs_after'].shift(-1)
     d['dRE'] = nxt_re.fillna(0) - d['RE'] + (d['runs_after'] - nxt_runs.fillna(0))
     d = d.dropna(subset=['dRE', 'x'])
-    den = float((d['x'] ** 2).sum())
-    return float((d['x'] * d['dRE']).sum() / den) if den > 0 else 0.0
+    den = float((d['w'] * d['x'] ** 2).sum())
+    return float((d['w'] * d['x'] * d['dRE']).sum() / den) if den > 0 else 0.0
 
 
 def type_features(df: pd.DataFrame, model: dict, df_players: pd.DataFrame | None) -> pd.DataFrame:
