@@ -612,14 +612,15 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
 # アプリの「予測の検証」ページ用の書き出し（2026-12-17）
 # ============================================================
 APP_VALIDATION_DIR = os.path.join(BASE_DIR, 'data', 'validation')
-APP_SPLITS = {'postseason': ('postseason', 0.2), 'season-tail': ('season-tail', 0.2),
-              'early-season': ('season-tail', 0.9)}
+APP_SPLITS = {'preseason': (None, None), 'postseason': ('postseason', 0.2), 'season-tail': ('season-tail', 0.2),
+              'early-season': ('season-tail', 0.9)}   # preseason = 2023〜2025年で学習 → 2026年の全試合
 
 
 def export_comparison(name: str, models: list[str] | None = None) -> pd.DataFrame:
     """
     テストの各打席に、機械学習モデルごとの予測を並べた表を作り、data/validation/{name}.csv.gz に保存する（2026-12-17 改訂）。
-    name: postseason（ポストシーズン）/ season-tail（シーズン終盤 20%）/ early-season（開幕直後 86試合で学習）
+    name: preseason（開幕前: 2023〜2025年だけで学習 → 2026年レギュラーシーズン全試合）/ postseason（ポストシーズン）/
+          season-tail（シーズン終盤 20%）/ early-season（開幕直後 86試合で学習）
     models: ml.ML_MODELS のキー（gb 勾配ブースティング / logit 多項ロジスティック回帰 / rf ランダムフォレスト /
             mlp ニューラルネットワーク）。省略すると全部。一部だけ作ったときは、既存の表のほかのモデルの列を残す
     どのモデルも同じ特徴量（選手の結果の割合・クラスター・アウト・走者・左右など）で1打席の結果7種類の確率を学習し、
@@ -629,19 +630,34 @@ def export_comparison(name: str, models: list[str] | None = None) -> pd.DataFram
     """
     import ml
     models = models or list(ml.ML_MODELS)
-    split, test_frac = APP_SPLITS[name]
     dfs = load_details_local()
     dates = load_game_dates()
     runs = calc_runs_after(concat_details([d for d in dfs if int(d['game_id'].iloc[0]) not in ALLSTAR_IDS]))
     gid = runs['game_id'].astype(int)
-    train_ids, test_ids = split_games(sorted(gid.unique()), split, test_frac, dates)
-    re24, _ = build_re24(runs[gid.isin(train_ids)])
-    runs = add_targets(runs, re24)
     pl = pd.read_csv(os.path.join(BASE_DIR, 'data', 'players.csv'), encoding='utf-8-sig',
                      dtype={'選手ID': str, '背番号': str})
     ss = load_past_stats()
     pr = core.load_past_runs(os.path.join(BASE_DIR, 'data', 'past', 'past_runs.csv.gz'))
-    tr_runs = runs[runs['game_id'].astype(int).isin(train_ids)]
+    if name == 'preseason':
+        # 開幕前の予測（2026-12-17）: 2023〜2025年だけで学習し、2026年のレギュラーシーズン全試合を予測する。
+        # 2025年を「今季」、2024・2023年を過去（重み 0.5、0.25）として学習。RE24 も 2023〜2025年（同じ重み）
+        year_now = 2025
+        tr_runs = pr[pr['年'] == year_now].copy()
+        tr_runs['ランナー'] = tr_runs['ランナー'].fillna('')
+        past_use, runs_use = ss[ss['年'] < year_now], pr[pr['年'] < year_now]
+        re24, _ = build_re24(pr, core.year_weights(pr, year_now=year_now))
+        tr_runs = add_targets(tr_runs, re24)
+        train_ids = set(pr['game_id'].astype(str))
+        test_ids = {g for g in gid.unique() if core.is_regular_season(g)}
+        dates.update(dict(zip(pr['game_id'].astype(int), pr['日付'])))
+    else:
+        split, test_frac = APP_SPLITS[name]
+        year_now, past_use, runs_use = core.SEASON_NOW, ss, pr
+        train_ids, test_ids = split_games(sorted(gid.unique()), split, test_frac, dates)
+        re24, _ = build_re24(runs[gid.isin(train_ids)])
+    runs = add_targets(runs, re24)
+    if name != 'preseason':
+        tr_runs = runs[runs['game_id'].astype(int).isin(train_ids)]
 
     te = ml.prepare_pa(runs[runs['game_id'].astype(int).isin(test_ids)], pl)
     for c in ('dRE', 'RE', 'runs_after'):
@@ -659,7 +675,8 @@ def export_comparison(name: str, models: list[str] | None = None) -> pd.DataFram
     out['RE24のみ|ΔRE'] = 0.0
     out['RE24のみ|得点'] = te['RE']
 
-    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'], past=ss, past_runs=pr, models=tuple(models))
+    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'], past=past_use, past_runs=runs_use,
+                          models=tuple(models), year_now=year_now)
     val = m['value'][te['アウト'].astype(int).to_numpy(), te['ri'].to_numpy()]
     yy = te['y'].to_numpy()
     for kind in models:

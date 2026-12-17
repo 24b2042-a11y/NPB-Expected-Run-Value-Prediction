@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from core import (RUNNER_LABEL, RUNNER_MAP, add_result_columns, attach_player_info, normalize_player_id,
-                  fastball_velocity, FORM_RATE, FORM_SIGN, past_event_counts, year_weights, PAST_DECAY)
+                  fastball_velocity, FORM_RATE, FORM_SIGN, past_event_counts, year_weights, PAST_DECAY, SEASON_NOW)
 
 EVENTS = ['SO', 'OUT', 'BB', '1B', '2B', '3B', 'HR']
 EVENT_LABEL = {'SO': '三振', 'OUT': '凡退', 'BB': '四死球', '1B': '単打', '2B': '二塁打', '3B': '三塁打', 'HR': '本塁打'}
@@ -278,7 +278,7 @@ def fit_classifier(kind: str, X: pd.DataFrame, y: pd.Series, sw: pd.Series):
 def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24: pd.DataFrame,
                    dre: pd.Series | None = None, past: pd.DataFrame | None = None,
                    past_decay: float = PAST_DECAY, past_runs: pd.DataFrame | None = None,
-                   models: tuple = ('gb',)) -> dict:
+                   models: tuple = ('gb',), year_now: int = SEASON_NOW) -> dict:
     """
     df_runs: calc_runs_after の出力（学習に使う試合。アプリではレギュラーシーズン全試合）
     re24: 同じ試合の RE24（期待得点の基準と ΔRE の計算に使う）
@@ -287,6 +287,7 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
     past_runs: 過去シーズンの全打席（past_data.py の past_runs.csv.gz）。学習データに重み past_decay^(年の差) で加える（2026-12-17）。
                過去の打席の特徴量（選手の割合）は、その年を除いた打席（今季＋ほかの過去の年）から計算する（その打席自身を使わない）。
                re24 は過去を含めたものを渡す
+    year_now: 重みの基準の年（df_runs の年）。開幕前の予測では 2025（2023〜2025年だけで学習する）
     """
 
     d = prepare_pa(df_runs, df_players)
@@ -295,8 +296,8 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
 
     # クラスター（学習データ全体の選手の割合で学習する）
     model = {'lg': lg, 'pitch_profile': _pitch_profile(df_players)}
-    model['past_b'] = past_event_counts(past, '打者', EVENTS, lg, past_decay) if past is not None else None
-    model['past_p'] = past_event_counts(past, '投手', EVENTS, lg, past_decay) if past is not None else None
+    model['past_b'] = past_event_counts(past, '打者', EVENTS, lg, past_decay, year_now) if past is not None else None
+    model['past_p'] = past_event_counts(past, '投手', EVENTS, lg, past_decay, year_now) if past is not None else None
     model['pitcher_bat'] = _pitcher_batting(d, lg)
     rb, nb = _rates(d, '打者ID', lg, model['pitcher_bat'], model['past_b'])
     rp, npp = _rates(d, '投手ID', lg, past=model['past_p'])
@@ -317,13 +318,13 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
     if past_runs is not None and not past_runs.empty:
         dp = prepare_pa(past_runs, df_players)
         dp['dRE'] = _delta_re(past_runs, re24).reindex(dp.index)
-        dp['_w'] = year_weights(dp, past_decay)
+        dp['_w'] = year_weights(dp, past_decay, year_now)
         xs = []
         for yr, t in dp.groupby('年'):
             # その年の打席は、その年を除いた過去の集計で特徴量を作る（打席自身の結果が特徴量に入らないように）
             st_y = past[past['年'] != yr] if past is not None else None
-            m_y = dict(model, past_b=past_event_counts(st_y, '打者', EVENTS, lg, past_decay) if st_y is not None else None,
-                       past_p=past_event_counts(st_y, '投手', EVENTS, lg, past_decay) if st_y is not None else None)
+            m_y = dict(model, past_b=past_event_counts(st_y, '打者', EVENTS, lg, past_decay, year_now) if st_y is not None else None,
+                       past_p=past_event_counts(st_y, '投手', EVENTS, lg, past_decay, year_now) if st_y is not None else None)
             xs.append(pd.concat([_player_features(t, d, lg, m_y), _context_features(t)], axis=1))
         Xp = pd.concat(xs).loc[dp.index][X.columns]
         X = pd.concat([X, Xp], ignore_index=True)

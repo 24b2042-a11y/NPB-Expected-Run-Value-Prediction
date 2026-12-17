@@ -1184,6 +1184,7 @@ def _fmt3(v):
 # ============================================================
 VALIDATION_DIR = os.path.join(BASE_DIR, 'data', 'validation')
 VALIDATION_TESTS = {
+    'preseason': '開幕前の予測（2023〜2025年だけで学習 → 2026年レギュラーシーズン全試合を予測）',
     'postseason': 'ポストシーズン（レギュラーシーズンで学習 → CS・日本シリーズを予測）',
     'season-tail': 'シーズン終盤（シーズン前半〜中盤の80%で学習 → 残り20%を予測）',
     'early-season': '開幕直後（最初の約10%で学習 → 残り90%を予測）',
@@ -1264,7 +1265,12 @@ def page_validation():
         return
     shown = sel if base in sel else [base] + sel
 
-    tab1, tab2, tab3, tab4 = st.tabs(['📋 精度の比較', '📈 予測と実際', '🔍 試合ごと', '👤 打者ごと'])
+    if test == 'preseason':
+        st.info('2026年の試合を1つも使わずに予測しています（RE24 も 2023〜2025年から計算）。'
+                '2026年は過去3年より得点が多い年だったので、どの方法も得点を少なめに予測します（平均誤差がマイナス）。'
+                'なお、各打席の打者・投手の組み合わせ（誰が何打席出たか）は実際の 2026年のものを使い、'
+                '選手の実力（打席の結果の確率）だけを予測しています。')
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(['📋 精度の比較', '📈 予測と実際', '🔍 試合ごと', '👤 打者ごと', '🏟 チームごと'])
     with tab1:
         res = compare_methods(df, shown, target, base=base)
         res.insert(1, '判定', res.apply(lambda r: _verdict(r, base), axis=1))
@@ -1360,6 +1366,29 @@ def page_validation():
                          width='stretch', height=400,
                          column_config={c: st.column_config.NumberColumn(format='%+.2f')
                                         for c in ['実際', '実際 − 予測'] + shown})
+    with tab5:
+        st.markdown('テストの打席の **打席の得点価値（ΔRE）の合計** を、攻撃したチームごとに実際と予測で比べます。'
+                    'プラスほど「平均的な打者より得点を生んだ」チームです。')
+        d5 = df.assign(攻撃チーム=np.where(df['イニング'].astype(str).str.contains('表'), df['ビジター'], df['ホーム']))
+        g5 = d5.groupby('攻撃チーム')
+        tt = g5.agg(打席=('ΔRE', 'size'), 実際=('ΔRE', 'sum'))
+        for m in shown:
+            tt[m] = g5[f'{m}|ΔRE'].sum()
+        tt = tt.sort_values('実際', ascending=False).reset_index()
+        cand_t = [m for m in shown if m != 'RE24のみ']
+        if cand_t:
+            m_t = st.selectbox('比べるモデル', cand_t,
+                               index=cand_t.index('勾配ブースティング') if '勾配ブースティング' in cand_t else 0,
+                               key='val_team_method')
+            fig = go.Figure([go.Bar(name='実際', x=tt['攻撃チーム'], y=tt['実際'], marker_color='#0F4C5C'),
+                             go.Bar(name=f'予測（{m_t}）', x=tt['攻撃チーム'], y=tt[m_t], marker_color='#D1495B')])
+            fig.update_layout(barmode='group', height=420, yaxis_title='ΔRE の合計（点）', margin=dict(t=30))
+            st.plotly_chart(fig, width='stretch')
+            corr = float(np.corrcoef(tt[m_t], tt['実際'])[0, 1]) if len(tt) > 2 else float('nan')
+            st.caption(f'予測と実際の相関係数 {corr:.2f}（{len(tt)} チーム）。'
+                       '得点環境の違いで全体が上下にずれても、チームの順番が合っていれば予測は役に立つ')
+        st.dataframe(tt, hide_index=True, width='stretch',
+                     column_config={c: st.column_config.NumberColumn(format='%+.1f') for c in ['実際'] + shown})
 
 
 def page_woba(type_model):

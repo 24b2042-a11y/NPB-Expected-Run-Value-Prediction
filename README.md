@@ -271,10 +271,11 @@ python past_data.py                             # 選手IDの対応と、年 × 
 
 ```bash
 python validate.py --export-app                 # 3つのテストすべて（各1〜2分）
-python validate.py --export-app postseason      # ポストシーズンだけ（season-tail / early-season も指定できる）
+python validate.py --export-app postseason      # ポストシーズンだけ（preseason / season-tail / early-season も指定できる）
+python validate.py --export-app preseason       # 開幕前の予測: 2023〜2025年だけで学習 → 2026年レギュラーシーズン全試合
 ```
 
-- 出力: `data/validation/{postseason,season-tail,early-season}.csv.gz`（テストの各打席に、各方法の予測を並べた表）と `info.csv`
+- 出力: `data/validation/{preseason,postseason,season-tail,early-season}.csv.gz`（テストの各打席に、各方法の予測を並べた表）と `info.csv`
 - 比べるモデル（2026-12-17 改訂）: 勾配ブースティング（アプリの既定）/ 多項ロジスティック回帰 / ランダムフォレスト /
   ニューラルネットワーク。どれも同じ特徴量で1打席の結果7種類の確率を学習する。基準は RE24のみ（打者・投手を考えない）
 - 一部のモデルだけ作り直す: `python validate.py --export-app early-season --models rf`（ほかのモデルの列は残る）
