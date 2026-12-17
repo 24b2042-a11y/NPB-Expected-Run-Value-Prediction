@@ -601,7 +601,7 @@ def build_season_batting(batter_df: pd.DataFrame) -> pd.DataFrame:
     シーズン成績（打率・出塁率・長打率・OPS・wOBA など）を作る。
 
     CSVに無い列は飛ばし、打数・塁打が無ければ打席などから補う。
-    wOBA は build_batter_woba と同じ式（四球をそのまま加算、分母は打席 - 敬遠 - 犠打）。
+    wOBA は build_batter_woba と同じ式（四球から敬遠を引いて係数を掛け、分母は 打席 − 敬遠 − 犠打）。
     必要な列（打席・安打）が無い場合は空の DataFrame を返す。
     """
     if batter_df is None or batter_df.empty or '区分種別' not in batter_df.columns:
@@ -646,7 +646,7 @@ def build_season_batting(batter_df: pd.DataFrame) -> pd.DataFrame:
         g['wOBA'] = np.where(den > 0, num / den, np.nan)
 
     order = ['選手名', '選手名_key', '球団', '試合', '打席', '打数', '得点', '安打', '2B', '3B', '本塁',
-             '塁打', '打点', '盗塁', '四球', '死球', '三振', '犠打', '犠飛',
+             '塁打', '打点', '盗塁', '四球', '敬遠', '死球', '三振', '犠打', '犠飛',
              '打率', '出塁率', '長打率', 'OPS', 'wOBA']
     return (g[[c for c in order if c in g.columns]]
             .sort_values('打席', ascending=False).reset_index(drop=True))
@@ -906,7 +906,7 @@ def build_yearly_stats(df_runs: pd.DataFrame, past_runs: pd.DataFrame | None) ->
     年 × 役割（打者・投手）× 選手ID の成績を、プレーバイプレー（2023〜2025年の NPB 公式 ＋ 今シーズンの一球速報）から集計する。
     選手成績ページで「過去3年と今シーズン」を同じ基準で並べるのに使う（2026-12-17）。
     wOBA の係数はどの年も NPB 2026 年の値（WOBA_W）なので、年どうしで比べられる。
-    Returns: 年, 役割, 選手ID, 打席, 打数, 安打, 二塁打, 三塁打, 本塁打, 四球, 死球, 三振, woba_num, woba_den
+    Returns: 年, 役割, 選手ID, 打席, 打数, 安打, 二塁打, 三塁打, 本塁打, 四球（敬遠を含む）, 敬遠, 死球, 三振, woba_num, woba_den
     """
     d = pool_runs(df_runs, past_runs)
     if '結果' not in d.columns:
@@ -915,31 +915,35 @@ def build_yearly_stats(df_runs: pd.DataFrame, past_runs: pd.DataFrame | None) ->
     r = d['結果']
     d['n_ab'] = (~r.isin(['BB', 'IBB', 'HBP', 'SF', 'SAC', 'UNKNOWN'])).astype(int)
     for k, codes in {'n_h': ['1B', '2B', '3B', 'HR'], 'n_2b': ['2B'], 'n_3b': ['3B'], 'n_hr': ['HR'],
-                     'n_bb': ['BB', 'IBB'], 'n_hbp': ['HBP'], 'n_so': ['SO']}.items():
+                     'n_bb': ['BB', 'IBB'], 'n_ibb': ['IBB'], 'n_hbp': ['HBP'], 'n_so': ['SO']}.items():
         d[k] = r.isin(codes).astype(int)
     d['n_pa'] = 1
     cols = {'n_pa': '打席', 'n_ab': '打数', 'n_h': '安打', 'n_2b': '二塁打', 'n_3b': '三塁打', 'n_hr': '本塁打',
-            'n_bb': '四球', 'n_hbp': '死球', 'n_so': '三振', 'woba_num': 'woba_num', 'woba_den': 'woba_den'}
+            'n_bb': '四球', 'n_ibb': '敬遠', 'n_hbp': '死球', 'n_so': '三振', 'woba_num': 'woba_num', 'woba_den': 'woba_den'}
     out = []
     for role, col in (('打者', '打者ID'), ('投手', '投手ID')):
-        x = d[d[col].notna()]
-        g = x.groupby(['年', x[col].astype(str)])[list(cols)].sum().rename(columns=cols).reset_index()
-        g = g.rename(columns={col: '選手ID'})
+        ids = d[col].map(normalize_player_id)   # 1600123.0 のような float の ID を players.csv の表記に揃える
+        x = d[ids.notna()]
+        g = x.groupby(['年', ids[ids.notna()].rename('選手ID')])[list(cols)].sum().rename(columns=cols).reset_index()
         g.insert(1, '役割', role)
         out.append(g)
     return pd.concat(out, ignore_index=True)
 
 
-def batter_years(career: pd.DataFrame, season_rows: pd.DataFrame | None, year_now: int = SEASON_NOW) -> pd.DataFrame:
+def batter_years(career: pd.DataFrame, season_rows: pd.DataFrame | None, past_ibb: dict | None = None,
+                 year_now: int = SEASON_NOW) -> pd.DataFrame:
     """
     打者の年度別成績（過去の stats_YYYY.csv ＋ 今シーズンの nf3 通算）を1つの表にする（2026-12-17）。
-    wOBA はどの年も同じ式・同じ係数（WOBA_W = NPB 2026）で計算し直す:
-      wOBA = (0.726×四球 + 0.735×死球 + 0.889×単打 + 1.360×二塁打 + 1.858×三塁打 + 2.164×本塁打) / (打席 − 犠打)
-      （過去の成績表には敬遠の列がないため、四球に敬遠を含めたまま数える）
+    wOBA はどの年も、今シーズンの成績一覧（build_season_batting）と同じ式・同じ係数（WOBA_W = NPB 2026）で計算し直す:
+      wOBA = (0.726×(四球 − 敬遠) + 0.735×死球 + 0.889×単打 + 1.360×二塁打 + 1.858×三塁打 + 2.164×本塁打) / (打席 − 敬遠 − 犠打)
+    四球はどの年も敬遠を含む（NPB の成績表・nf3 とも 打席 = 打数 + 四球 + 死球 + 犠打 + 犠飛）。
+    敬遠: 今シーズンは nf3 の列、過去の年は past_ibb（{年: 敬遠の数}。プレーバイプレーから数えた数）。
+          分からない年は 0 として計算する（その年の wOBA は敬遠の分だけわずかに高めになる）
     """
     rows = []
     if career is not None and not career.empty:
         c = career[career['年度'] < year_now].copy()
+        c['敬遠'] = pd.to_numeric(c['年度'], errors='coerce').map(past_ibb or {})
         rows.append(c.rename(columns={'所属球団': '球団'}))
     if season_rows is not None and not season_rows.empty:
         s = season_rows.rename(columns={'2B': '二塁打', '3B': '三塁打', '本塁': '本塁打'}).copy()
@@ -948,14 +952,15 @@ def batter_years(career: pd.DataFrame, season_rows: pd.DataFrame | None, year_no
     if not rows:
         return pd.DataFrame()
     d = pd.concat(rows, ignore_index=True)
-    num = ['試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁', '四球', '死球', '三振', '犠打', '犠飛']
+    num = ['試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁', '四球', '敬遠', '死球', '三振',
+           '犠打', '犠飛']
     for c in num:
         d[c] = pd.to_numeric(d[c], errors='coerce') if c in d.columns else np.nan
     f = d[num].fillna(0)
     single = f['安打'] - f['二塁打'] - f['三塁打'] - f['本塁打']
-    woba_num = (WOBA_W['BB'] * f['四球'] + WOBA_W['HBP'] * f['死球'] + WOBA_W['S'] * single
+    woba_num = (WOBA_W['BB'] * (f['四球'] - f['敬遠']).clip(lower=0) + WOBA_W['HBP'] * f['死球'] + WOBA_W['S'] * single
                 + WOBA_W['D'] * f['二塁打'] + WOBA_W['T'] * f['三塁打'] + WOBA_W['HR'] * f['本塁打'])
-    den = f['打席'] - f['犠打']
+    den = f['打席'] - f['敬遠'] - f['犠打']
     obp_den = f['打数'] + f['四球'] + f['死球'] + f['犠飛']
     tb = f['安打'] + f['二塁打'] + 2 * f['三塁打'] + 3 * f['本塁打']
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -964,11 +969,11 @@ def batter_years(career: pd.DataFrame, season_rows: pd.DataFrame | None, year_no
         d['長打率'] = np.where(f['打数'] > 0, tb / f['打数'], np.nan)
         d['wOBA'] = np.where(den > 0, woba_num / den, np.nan)
     d['OPS'] = d['出塁率'] + d['長打率']
-    d['球団'] = d['球団'].astype(str).str.replace('\u3000', '', regex=False)
+    d['球団'] = d['球団'].fillna('').astype(str).str.replace('\u3000', '', regex=False)
     d['年度'] = pd.to_numeric(d['年度'], errors='coerce').astype(int)
     d = d[d['打席'].fillna(0) > 0]   # 打席のない行（守備・代走だけの球団など）は除く
     cols = ['年度', '球団', '試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁',
-            '四球', '死球', '三振', '打率', '出塁率', '長打率', 'OPS', 'wOBA']
+            '四球', '敬遠', '死球', '三振', '打率', '出塁率', '長打率', 'OPS', 'wOBA']
     return d[cols].sort_values(['年度', '打席'], ascending=[True, False]).reset_index(drop=True)
 
 

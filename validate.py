@@ -13,7 +13,7 @@ validate.py — 得点期待値予測の検証（学習データとテストデ�
 
 予測の形（打者能力 w = その打者の wOBA 予測、lg = リーグ平均 wOBA）
     乗法型（以前のアプリの式）: runs_after = RE × (w / lg)、        dRE = RE × (w / lg − 1)
-    加法型（wRAA 型。2026-11-26 からアプリの式）: runs_after = RE + k × (w − lg)、 dRE = k × (w − lg)
+    加法型（wRAA 型。2026-11-26〜12-17 のアプリの式。今のメインの予測は機械学習）: runs_after = RE + k × (w − lg)、 dRE = k × (w − lg)
         k は学習データで dRE を (w − lg) に回帰して求める（切片なし。打者全体 wOBA を使用）
 
 打者能力 w の作り方
@@ -538,7 +538,7 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
     機械学習（ml.py）の検証。学習データで ml.build_ml_model を作り、テストの打席で比べる。
       log loss: 1打席の結果7種類の確率の当てはまり（小さいほど良い）。リーグ平均・log5・勾配ブースティング
       ΔRE / runs_after: 確率から出した打席の得点価値（Σ 確率 × 平均 ΔRE(状況, 結果)）と、
-                        足し算の式（アプリの「補正後期待得点」。打者+投手+相性）を、RE24 だけと比べる（RMSE の差）
+                        足し算の式（2026-12-17 までのアプリの「補正後期待得点」。打者+投手+相性）を、RE24 だけと比べる（RMSE の差）
     """
     import ml
     from sklearn.metrics import log_loss
@@ -589,7 +589,7 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
 
     rows = []
     preds = {k: (v * val).sum(axis=1) for k, v in probs.items()}
-    preds['足し算の式（アプリの補正後期待得点）'] = app_dre
+    preds['足し算の式（以前のアプリの補正後期待得点）'] = app_dre
     for name, pred in preds.items():
         d_dre = _diff((dre - pred) ** 2, dre ** 2)
         d_ra = _diff((ra_res - pred) ** 2, ra_res ** 2)
@@ -625,7 +625,7 @@ def export_comparison(name: str, models: list[str] | None = None) -> pd.DataFram
             mlp ニューラルネットワーク）。省略すると全部。一部だけ作ったときは、既存の表のほかのモデルの列を残す
     どのモデルも同じ特徴量（選手の結果の割合・クラスター・アウト・走者・左右など）で1打席の結果7種類の確率を学習し、
     期待得点 = RE24 + Σ 確率 × 場面ごとの平均ΔRE とする。学習は学習の試合＋2023〜2025年の試合（重み 0.5^年の差）。
-    基準は「RE24のみ」（打者・投手を考えない）。評価の基準の RE24・ΔRE は学習の 2026年の試合の RE24
+    基準は「RE24のみ」（打者・投手を考えない）。評価の基準の RE24・ΔRE は学習の試合の RE24（開幕前の予測は 2023〜2025年）
     列: 試合・場面・打者・結果と、方法ごとの「{方法}|ΔRE」「{方法}|得点」「{方法}|確率」（実際の結果の確率）
     """
     import ml

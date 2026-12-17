@@ -41,7 +41,7 @@ CODE_VERSION = hashlib.md5(b''.join(
 from core import (
     build_model_from_dfs, predict_type_one, find_batter_id, team_pitcher_weights,
     get_player_career, get_player_current_team, get_team_avg_runs_allowed,
-    normalize_name, normalize_team_name, build_season_batting, batter_years, pitcher_years,
+    normalize_name, normalize_team_name, normalize_player_id, build_season_batting, batter_years, pitcher_years,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
     woba_stats, woba_breakdown, RISP_BITS as core_RISP, PAST_DECAY, load_past_runs,
     VALIDATION_TARGETS, validation_methods, compare_methods, calibration_table, player_error_table,
@@ -363,8 +363,8 @@ def page_pitcher_section(df_pitchers, opponent: str | None = None, type_model: d
     render_pitcher_stats(df_pitchers, opponent, key_prefix='main_pitcher', type_model=type_model)
 
 
-def pitcher_id_of(type_model: dict | None, name_key: str, team) -> str | None:
-    """投手（nf3 の名前・球団）→ スポナビの選手ID（選手マスタ data/players.csv で照合）"""
+def player_id_of(type_model: dict | None, name_key: str, team) -> str | None:
+    """選手（nf3 の名前・球団）→ スポナビの選手ID（選手マスタ data/players.csv で照合。同名の別人は球団で選ぶ）"""
     players = (type_model or {}).get('players')
     if players is None or players.empty:
         return None
@@ -372,7 +372,7 @@ def pitcher_id_of(type_model: dict | None, name_key: str, team) -> str | None:
     if len(m) > 1:
         same = m[m['球団'].map(normalize_team_name) == normalize_team_name(team)]
         m = same if not same.empty else m
-    return None if m.empty else str(m.iloc[0]['選手ID'])
+    return None if m.empty else normalize_player_id(m.iloc[0]['選手ID'])
 
 
 def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: str = 'pitcher',
@@ -427,8 +427,7 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
     a1, a2, a3, a4 = st.columns(4)
     a1.metric('防御率', _fmt(sel['防御率']))
     a2.metric('投球回', _ip_str(sel['投球回']))
-    a3.metric('登板（先発/救援）',
-              f"{_int_str(sel['試合'])}（{_int_str(sel['先発'])}/{_int_str(sel['救援'])}）")
+    a3.metric(f"登板（先発 {_int_str(sel['先発'])}・救援 {_int_str(sel['救援'])}）", _int_str(sel['試合']))
     a4.metric('被打者', _int_str(sel['被打者']))
 
     b1, b2, b3, b4 = st.columns(4)
@@ -452,7 +451,7 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
 
     tab_year, tab_opp, tab_std = st.tabs([f'年度別成績（2023〜{CURRENT_SEASON}年）', '対戦相手別', '球場別'])
     with tab_year:
-        pid = pitcher_id_of(type_model, sel['選手名_key'], sel['球団'])
+        pid = player_id_of(type_model, sel['選手名_key'], sel['球団'])
         d = pitcher_years((type_model or {}).get('yearly'), pid)
         if d.empty:
             st.caption('年度別の成績データが見つかりません（選手マスタに登録がない投手は表示できません）。')
@@ -470,9 +469,12 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
                                              line=dict(color=color)))
                 fig.add_trace(go.Scatter(x=d['年度'], y=d['被wOBA'], mode='lines+markers', name='被wOBA',
                                          line=dict(color='#9467bd'), yaxis='y2'))
+                lo = min(0.25, float(d['被wOBA'].min()) - 0.02)
+                hi = max(0.35, float(d['被wOBA'].max()) + 0.02)
                 fig.update_layout(title=dict(text='年度別の推移', y=0.97), height=340,
-                                  xaxis=dict(dtick=1, title='年度'), yaxis=dict(title='%'),
-                                  yaxis2=dict(title='被wOBA', overlaying='y', side='right', showgrid=False),
+                                  xaxis=dict(dtick=1, title='年度'), yaxis=dict(title='%', rangemode='tozero'),
+                                  yaxis2=dict(title='被wOBA', overlaying='y', side='right', showgrid=False,
+                                              range=[lo, hi], tickformat='.3f'),
                                   margin=dict(l=20, r=20, t=80, b=20),
                                   legend=dict(orientation='h', y=1.02, yanchor='bottom', x=0))
                 st.plotly_chart(fig, width='stretch')
@@ -498,7 +500,7 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
 # ============================================================
 # 打者の個人成績（メインページ・選手成績ページ共通）
 # ============================================================
-def render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season=None):
+def render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season=None, type_model=None):
     tabs = st.tabs([f'年度別成績（2023〜{CURRENT_SEASON}年）', '今シーズン（対戦相手別 wOBA）',
                     '対戦球団別（実測打率・得点期待値）'])
     tab_year, tab_recent, tab_real = tabs
@@ -508,7 +510,12 @@ def render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_se
         mine = pd.DataFrame()
         if df_season is not None and not df_season.empty:
             mine = df_season[df_season['選手名_key'] == normalize_name(batter)].sort_values('打席', ascending=False)
-        years = batter_years(get_player_career(df_career, batter), mine)
+        # 過去の年の敬遠はプレーバイプレーから数える（NPB の年度別成績に敬遠の列がないため）
+        pid = player_id_of(type_model, normalize_name(batter), mine['球団'].iloc[0] if not mine.empty else None)
+        yearly = (type_model or {}).get('yearly')
+        past_ibb = ({} if pid is None or yearly is None else
+                    yearly[(yearly['役割'] == '打者') & (yearly['選手ID'] == pid)].set_index('年')['敬遠'].to_dict())
+        years = batter_years(get_player_career(df_career, batter), mine, past_ibb)
         if years.empty:
             st.caption('年度別の成績データが見つかりません。')
         else:
@@ -518,15 +525,18 @@ def render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_se
             show = years.copy()
             for c in ('打率', '出塁率', '長打率', 'OPS', 'wOBA'):
                 show[c] = show[c].round(3)
-            for c in ('試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁', '四球', '死球', '三振'):
-                show[c] = show[c].astype('Int64')
+            for c in ('試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁', '四球', '敬遠', '死球', '三振'):
+                show[c] = show[c].round().astype('Int64')
             st.dataframe(show, width='stretch', hide_index=True,
                          column_config={'年度': st.column_config.NumberColumn(format='%d')})
             if years['年度'].nunique() >= 2:
                 per_year = years.sort_values('打席').groupby('年度').tail(1).sort_values('年度')
                 st.plotly_chart(plot_career_trend(per_year), width='stretch')
             note = (f'2023〜2025年は NPB の年度別成績、{CURRENT_SEASON}年は対戦相手別成績（nf3）の合計です。'
-                    'wOBA はどの年も NPB 2026 年の係数で計算し直しているので、年どうしで比べられます。')
+                    'wOBA はどの年も成績一覧と同じ式（NPB 2026 年の係数、敬遠は除く）で計算し直しているので、年どうしで比べられます。'
+                    '過去の年の敬遠はプレーバイプレーから数えた数です。')
+            if years.loc[years['年度'] < CURRENT_SEASON, '敬遠'].isna().any():
+                note += '敬遠が空欄の年は数が分からないので 0 として計算しています（wOBA がわずかに高めになります）。'
             if years.groupby('年度').size().max() > 1:
                 note += '移籍した年は球団ごとに行が分かれます（グラフと上の数字は打席の多い球団）。'
             st.caption(note)
@@ -703,7 +713,7 @@ def page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_seas
         elif candidates:
             team = team_of.get(normalize_name(batter))
             st.markdown(f'### {batter}' + (f'　{team}' if team else ''))
-            render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season)
+            render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season, type_model)
         st.caption(f'所属球団は{CURRENT_SEASON}年の成績（nf3）の球団です（移籍した選手は打席の多い方）。')
 
     with tab_pit:
@@ -750,7 +760,8 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
                  '手元で `python scraper.py --refetch` を実行してください。')
         st.stop()
     lg = type_model['lg']
-    st.caption(f'使用データ: レギュラーシーズン {n_games} 試合 / {n_pa:,} 打席  |  リーグ平均 wOBA: {lg:.3f}')
+    st.caption(f'{CURRENT_SEASON}年レギュラーシーズン {n_games} 試合 / {n_pa:,} 打席（機械学習の学習と RE24 には'
+               f' 2023〜2025年の試合も使う）  |  {CURRENT_SEASON}年のリーグ平均 wOBA: {lg:.3f}')
     st.divider()
 
     # ---- 選手名テキスト入力（インクリメンタルサーチ） ----
@@ -838,7 +849,8 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
                                     horizontal=True, key='pitcher_form')
             st.caption(_form_caption(form_of(type_model.get('form'), '投手', pitcher), '投手',
                                      tp.at[pitcher, '被wOBA']))
-    st.caption(f'好調・不調は打者の wOBA（投手は被 wOBA）を ±{FORM_RATE:.0%} 補正します。'
+    st.caption(f'好調・不調は、出塁する結果（四死球・安打）の確率を打者は ±{FORM_RATE:.0%}、投手は逆向きに補正します'
+               '（アウトの確率で合計を 100% に戻す）。'
                '2026年のデータでは、直近の調子が次の試合の成績を当てる効果は確認できていません（参考機能）。')
 
     st.divider()
@@ -942,7 +954,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
         e2.metric(f'実測得点期待値 vs {opponent}',
                  f"{r['得点期待値']:.3f}" if r['得点期待値'] is not None else 'N/A')
         e3.metric('実測打席数（対戦球団）', f"{int(r['打席'])}")
-        st.caption('※ 実際のプレーバイプレーから集計した数値（アウト・ランナー状況は区切らない）')
+        st.caption(f'※ {CURRENT_SEASON}年の実際のプレーバイプレーから集計した数値（アウト・ランナー状況は区切らない）')
     else:
         st.caption(f'{batter} vs {opponent} の実測データがありません。')
 
@@ -962,7 +974,8 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
 
     # ---- 状況別の実測打率・得点期待値（球団を問わず全体） ----
     st.subheader('📐 状況別 実測打率・得点期待値')
-    st.caption('全対戦相手を合わせた実際のプレーバイプレーから集計（標本数が少ない場面は N/A）')
+    st.caption(f'{CURRENT_SEASON}年のレギュラーシーズンの実際のプレーバイプレーから集計（全対戦相手。標本数が少ない場面は N/A）。'
+               '上の RE24 は 2023〜2025年も含むので、得点期待値は少し違う')
     st.dataframe(
         df_situational_stats.style.background_gradient(
             subset=['打率', '得点期待値'], cmap='RdYlGn',
@@ -999,7 +1012,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     # ---- 選手個人成績 ----
     st.subheader(f'👤 {batter} の個人成績')
 
-    render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season)
+    render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season, type_model)
 
     # ---- 投手の成績 ----
     page_pitcher_section(df_pitchers, opponent, type_model)
@@ -1062,8 +1075,8 @@ def page_simulation(type_model):
         return
     sim = type_model['sim']
     st.caption('スタメンと先発投手を入れると、1打席ずつの結果を確率で引いて試合を何度も繰り返し、勝率と予想スコアを出します。'
-               '打者・投手の今季の成績（三振・四死球・単打・長打・本塁打の割合）、打者タイプ × 投手タイプの相性、'
-               '調子を使います。先発は今季の先発での対戦打者数で降板し、その後は救援陣が投げます'
+               '打者・投手の成績（三振・四死球・単打・長打・本塁打の割合。今季に 2023〜2025年を重み付きで足す）、'
+               '打者タイプ × 投手タイプの相性、調子を使います。先発は今季の先発での対戦打者数で降板し、その後は救援陣が投げます'
                '（7回以降・点差3点以内は、今季その場面で投げた勝ちパターン中心の救援陣）。')
 
     auto_form = st.toggle('調子を直近の成績から自動で設定する（オフ = 全員「普通」）', value=False, key='sim_auto_form')
@@ -1072,7 +1085,7 @@ def page_simulation(type_model):
                             'それ以外の場面はそれ以外で投げた救援。短期決戦: いつも接戦の終盤の救援陣')
     use_ml = st.toggle('打席結果の確率を機械学習で出す（オフ = log5）', value=False, key='sim_use_ml',
                        help='機械学習では、アウト・走者・ホーム/ビジターによっても確率が変わります。'
-                            '2026年のポストシーズンでは、試合の得点・勝敗の当たり具合は log5 の方が良かったので既定はオフ')
+                            '2026年のポストシーズンの検証（2026-12-03）では、試合の得点・勝敗の当たり具合は log5 の方が良かったので既定はオフ')
     ca, ch = st.columns(2)
     with ca:
         away = _sim_team_inputs(sim, type_model, 'away', 'ビジター（先攻）', 4, auto_form)
@@ -1136,8 +1149,8 @@ def page_simulation(type_model):
     st.dataframe(log[['回', '表裏', '攻撃', '打順', '打者', '投手', 'アウト', '走者', '結果', '得点', 'スコア']],
                  width='stretch', height=420, hide_index=True)
     st.caption('※ 結果は「三振・凡退・四死球・単打・二塁打・三塁打・本塁打」の7種類。走者の進み方（併殺・進塁打・盗塁など）は'
-               '今季の一球速報で同じ状況・同じ結果のときに実際に起きたことから引いています。代打・守備交代・救援投手の個別の起用は'
-               '入れていません。')
+               '2023〜2026年のプレーバイプレーで同じ状況・同じ結果のときに実際に起きたことから引いています（過去の年ほど軽く数える）。'
+               '代打・守備交代・救援投手の個別の起用は入れていません。')
 
 
 # ============================================================
@@ -1174,7 +1187,7 @@ VALIDATION_TESTS = {
 }
 VALIDATION_METHOD_NOTES = {
     'RE24のみ': 'アウト・走者の24場面ごとの平均得点だけ（基準。打者・投手を考えない「何もしない場合」の物差し）',
-    '勾配ブースティング': '決定木を少しずつ足して誤差を減らすモデル（HistGradientBoosting。今のアプリの「機械学習の期待得点」）',
+    '勾配ブースティング': '決定木を少しずつ足して誤差を減らすモデル（HistGradientBoosting。メインページの「期待得点」に使っているモデル）',
     '多項ロジスティック回帰': '特徴量の重み付き和から7種類の確率を出す、いちばん単純なモデル（特徴量は標準化）',
     'ランダムフォレスト': '打席を選び直して作った決定木 200 本の多数決の平均',
     'ニューラルネットワーク': '多層パーセプトロン（64→32 個のニューロン、特徴量は標準化、早期終了）',
@@ -1243,8 +1256,8 @@ def page_validation():
             '計算した範囲で、区間全体がマイナスなら「偶然ではなく良い」と言える\n'
             '- **平均誤差** = 平均(予測 − 実際)。プラスなら多めに予測している\n'
             '- **log loss** = −平均(log 実際に起きた結果の確率)。結果7種類の確率がどれだけ当たっているか。小さいほど良い')
-    if not sel:
-        st.warning('モデルを1つ以上選んでください。')
+    if not [m for m in sel if m != 'RE24のみ']:   # 「RE24のみ」だけでは比べるものがない
+        st.warning('機械学習のモデルを1つ以上選んでください。')
         return
     shown = sel if base in sel else [base] + sel
 
@@ -1252,7 +1265,8 @@ def page_validation():
         st.info('2026年の試合を1つも使わずに予測しています（RE24 も 2023〜2025年から計算）。'
                 '2026年は過去3年より得点が多い年だったので、どの方法も得点を少なめに予測します（平均誤差がマイナス）。'
                 'なお、各打席の打者・投手の組み合わせ（誰が何打席出たか）は実際の 2026年のものを使い、'
-                '選手の実力（打席の結果の確率）だけを予測しています。')
+                '選手の実力（打席の結果の確率）だけを予測しています。投手の球速・球種の割合（選手マスタ）は 2026年のものですが、'
+                '使わずに学習しても結果はほぼ同じでした（勾配ブースティングの RE24 との差 −0.0012、チームの相関 0.94。2026-12-17）。')
     tab1, tab2, tab3, tab4, tab5 = st.tabs(['📋 精度の比較', '📈 予測と実際', '🔍 試合ごと', '👤 打者ごと', '🏟 チームごと'])
     with tab1:
         res = compare_methods(df, shown, target, base=base)
@@ -1386,7 +1400,7 @@ def page_woba(type_model):
     w = type_model.get('woba_weights')
     st.caption('一球速報の打席から wOBA を計算します。'
                'wOBA = (0.726×四球 + 0.735×死球 + 0.889×単打 + 1.360×二塁打 + 1.858×三塁打 + 2.164×本塁打)'
-               ' ÷ (打席 − 敬遠 − 犠打)。係数は 2026年 NPB のデータから算出（下の「係数の算出」）。')
+               ' ÷ (打席 − 敬遠 − 犠打)。係数は 2026年 NPB のデータから算出した値（下の「係数の算出」）。')
 
     role = st.radio('対象', ['打者', '投手'], horizontal=True, key='woba_role')
     me, opp = ('打者', '投手') if role == '打者' else ('投手', '打者')
@@ -1422,13 +1436,13 @@ def page_woba(type_model):
                                       '直近30試合', 'ポストシーズン', '全試合'], key='woba_period')
     with c2:
         runner = st.selectbox('走者', ['すべて', '走者なし', '走者あり', '得点圏', '満塁'], key='woba_runner')
-    c1, c2, c3 = st.columns(3)
+    # 3列に並べると、狭い画面でアウトのボタンがはみ出して隣の列と重なるので、2列＋1行にする
+    c1, c2 = st.columns([1, 2])
     with c1:
         lr = _pick(f'{opp}の左右', ['右', '左'], 'woba_lr')
     with c2:
         outs = _pick('アウト', [0, 1, 2], 'woba_outs', fmt=lambda o: f'{o}アウト')
-    with c3:
-        hv = _pick('ホーム/ビジター', ['ホーム', 'ビジター'], 'woba_hv')
+    hv = _pick('ホーム/ビジター', ['ホーム', 'ビジター'], 'woba_hv')
     types = sorted(pa_all['相手のタイプ'].dropna().unique())
     typ = _pick(f'{opp}のタイプ', types, f'woba_type_{role}')
     teams = sorted(pa_all['対戦球団'].dropna().unique())
@@ -1507,11 +1521,14 @@ def page_woba(type_model):
                        f"凡退の得点価値 {w['out_value']:.3f} との差に wOBA スケール {w['scale']:.3f} を掛けて、"
                        f"リーグ平均 wOBA がリーグ出塁率 {w['league_obp']:.3f} と同じになるようにしている。")
             names_ = {'BB': '四球（敬遠除く）', 'HBP': '死球', 'S': '単打', 'D': '二塁打', 'T': '三塁打', 'HR': '本塁打'}
-            from core import WOBA_W_MLB
+            from core import WOBA_W_MLB, WOBA_W
             st.dataframe(pd.DataFrame({'結果': list(names_.values()),
-                                       'NPB 2026（算出）': [round(w['weights'][k], 3) for k in names_],
+                                       '使用中（NPB 2026）': [WOBA_W[k] for k in names_],
+                                       '今のデータで算出し直した値': [round(w['weights'][k], 3) for k in names_],
                                        'MLB（以前の値）': [WOBA_W_MLB[k] for k in names_]}),
                          width='stretch', hide_index=True)
+            st.caption('アプリの wOBA は「使用中」の係数（core.WOBA_W）で固定している。データを取り直すと算出し直した値は少し動くが、'
+                       '差は 0.01 未満で、wOBA への影響は 0.001 未満')
             lab = {'1B': '単打', '2B': '二塁打', '3B': '三塁打', 'HR': '本塁打', 'BB': '四球', 'IBB': '敬遠',
                    'HBP': '死球', 'SO': '三振', 'OUT': '凡打', 'SF': '犠飛', 'SAC': '犠打', 'ROE': '失策出塁',
                    'UNKNOWN': '判定不能'}
@@ -1549,8 +1566,8 @@ def main():
         st.session_state['current_page'] = page
 
         st.divider()
-        st.caption('一球速報（2023〜2026年）で学習した機械学習で、1打席の結果の確率を予測し、'
-                   '場面ごとの期待得点（RE24 ＋ 打席の得点価値）を推定します。')
+        st.caption('プレーバイプレー（2023〜2025年は NPB 公式、2026年は一球速報）で学習した機械学習で、'
+                   '1打席の結果の確率を予測し、場面ごとの期待得点（RE24 ＋ 打席の得点価値）を推定します。')
 
     current = st.session_state['current_page']
 
