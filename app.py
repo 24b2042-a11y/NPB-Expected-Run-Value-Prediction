@@ -41,7 +41,7 @@ CODE_VERSION = hashlib.md5(b''.join(
 from core import (
     build_model_from_dfs, predict_type_one, find_batter_id, team_pitcher_weights,
     get_player_career, get_player_current_team, get_team_avg_runs_allowed,
-    normalize_name, normalize_team_name, build_season_batting,
+    normalize_name, normalize_team_name, build_season_batting, batter_years, pitcher_years,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
     woba_stats, woba_breakdown, RISP_BITS as core_RISP, PAST_DECAY, load_past_runs,
     VALIDATION_TARGETS, validation_methods, compare_methods, calibration_table, player_error_table,
@@ -83,9 +83,13 @@ st.markdown("""
 [class*="st-key-textmetric"] [data-testid="stMetricValue"] {
     font-size: 1.35rem !important; line-height: 1.45 !important;
 }
-[class*="st-key-textmetric"] [data-testid="stMetricValue"] div {
+[class*="st-key-textmetric"] [data-testid="stMetricValue"] div,
+[class*="st-key-textmetric"] [data-testid="stMetricValue"] p {
     white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+    overflow-wrap: anywhere; word-break: normal;
 }
+[data-testid="stMetricLabel"] { height: auto !important; min-height: 1.5rem; }
+[data-testid="stMetric"] { overflow: visible; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -298,19 +302,21 @@ def plot_24_bar(df_all, batter_name, opponent):
 
 
 def plot_career_trend(df_career):
-    """過去成績の推移（打率・出塁率・長打率・OPS）"""
+    """年度別成績の推移（打率・出塁率・長打率・OPS・wOBA）"""
     fig = go.Figure()
     for col, color in [('打率', '#1f77b4'), ('出塁率', '#ff7f0e'),
-                       ('長打率', '#2ca02c'), ('OPS', '#d62728')]:
+                       ('長打率', '#2ca02c'), ('OPS', '#d62728'), ('wOBA', '#9467bd')]:
+        if col not in df_career.columns:
+            continue
         fig.add_trace(go.Scatter(
             x=df_career['年度'], y=df_career[col],
             mode='lines+markers', name=col, line=dict(color=color),
         ))
     fig.update_layout(
-        title='過去成績の推移', xaxis_title='年度', yaxis_title='値',
-        xaxis=dict(dtick=1), height=320,
-        margin=dict(l=20, r=20, t=40, b=20),
-        legend=dict(orientation='h', y=1.15),
+        title=dict(text='年度別成績の推移', y=0.97), xaxis_title='年度', yaxis_title='値',
+        xaxis=dict(dtick=1), height=360,
+        margin=dict(l=20, r=20, t=80, b=20),
+        legend=dict(orientation='h', y=1.02, yanchor='bottom', x=0),
     )
     return fig
 
@@ -351,13 +357,26 @@ def _int_str(v) -> str:
     return 'N/A' if v is None or pd.isna(v) else str(int(v))
 
 
-def page_pitcher_section(df_pitchers, opponent: str | None = None):
+def page_pitcher_section(df_pitchers, opponent: str | None = None, type_model: dict | None = None):
     st.divider()
     st.subheader('🧢 投手の成績')
-    render_pitcher_stats(df_pitchers, opponent, key_prefix='main_pitcher')
+    render_pitcher_stats(df_pitchers, opponent, key_prefix='main_pitcher', type_model=type_model)
 
 
-def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: str = 'pitcher'):
+def pitcher_id_of(type_model: dict | None, name_key: str, team) -> str | None:
+    """投手（nf3 の名前・球団）→ スポナビの選手ID（選手マスタ data/players.csv で照合）"""
+    players = (type_model or {}).get('players')
+    if players is None or players.empty:
+        return None
+    m = players[players['選手名_key'] == name_key]
+    if len(m) > 1:
+        same = m[m['球団'].map(normalize_team_name) == normalize_team_name(team)]
+        m = same if not same.empty else m
+    return None if m.empty else str(m.iloc[0]['選手ID'])
+
+
+def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: str = 'pitcher',
+                         type_model: dict | None = None):
     if df_pitchers is None or df_pitchers.empty:
         st.caption('投手データがありません。手元で `python pitcher_scraper.py` を実行して取得してください。')
         return
@@ -431,7 +450,35 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
             d[c] = d[c].round(2)
         return d[[c for c in show_cols if c in d.columns]].reset_index(drop=True)
 
-    tab_opp, tab_std = st.tabs(['対戦相手別', '球場別'])
+    tab_year, tab_opp, tab_std = st.tabs([f'年度別成績（2023〜{CURRENT_SEASON}年）', '対戦相手別', '球場別'])
+    with tab_year:
+        pid = pitcher_id_of(type_model, sel['選手名_key'], sel['球団'])
+        d = pitcher_years((type_model or {}).get('yearly'), pid)
+        if d.empty:
+            st.caption('年度別の成績データが見つかりません（選手マスタに登録がない投手は表示できません）。')
+        else:
+            for c in ('K%', 'BB%'):
+                d[c] = d[c].round(1)
+            for c in ('被打率', '被wOBA'):
+                d[c] = d[c].round(3)
+            st.dataframe(d, width='stretch', hide_index=True,
+                         column_config={'年度': st.column_config.NumberColumn(format='%d')})
+            if d['年度'].nunique() >= 2:
+                fig = go.Figure()
+                for col, color in [('K%', '#d62728'), ('BB%', '#1f77b4')]:
+                    fig.add_trace(go.Scatter(x=d['年度'], y=d[col], mode='lines+markers', name=col,
+                                             line=dict(color=color)))
+                fig.add_trace(go.Scatter(x=d['年度'], y=d['被wOBA'], mode='lines+markers', name='被wOBA',
+                                         line=dict(color='#9467bd'), yaxis='y2'))
+                fig.update_layout(title=dict(text='年度別の推移', y=0.97), height=340,
+                                  xaxis=dict(dtick=1, title='年度'), yaxis=dict(title='%'),
+                                  yaxis2=dict(title='被wOBA', overlaying='y', side='right', showgrid=False),
+                                  margin=dict(l=20, r=20, t=80, b=20),
+                                  legend=dict(orientation='h', y=1.02, yanchor='bottom', x=0))
+                st.plotly_chart(fig, width='stretch')
+            st.caption('2023〜2025年は NPB 公式、2026年は一球速報のプレーバイプレー（レギュラーシーズン）から数えています。'
+                       'K%・BB% は対戦打者に対する割合（四球は敬遠を含む）、被wOBA は NPB 2026 年の係数です。'
+                       '過去の年は選手の対応がとれた分だけ表示します。')
     with tab_opp:
         d = split_table('対戦相手')
         if d.empty:
@@ -452,16 +499,37 @@ def render_pitcher_stats(df_pitchers, opponent: str | None = None, key_prefix: s
 # 打者の個人成績（メインページ・選手成績ページ共通）
 # ============================================================
 def render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season=None):
-    tab_names = ['今シーズン（対戦相手別 wOBA）', '対戦球団別（実測打率・得点期待値）', '過去3年成績']
-    if df_season is not None:
-        tab_names = [f'{CURRENT_SEASON}年成績'] + tab_names
-    tabs = st.tabs(tab_names)
-    if df_season is not None:
-        with tabs[0]:
-            render_season_batting(batter, df_season)
-        tab_recent, tab_real, tab_career = tabs[1:]
-    else:
-        tab_recent, tab_real, tab_career = tabs
+    tabs = st.tabs([f'年度別成績（2023〜{CURRENT_SEASON}年）', '今シーズン（対戦相手別 wOBA）',
+                    '対戦球団別（実測打率・得点期待値）'])
+    tab_year, tab_recent, tab_real = tabs
+
+    with tab_year:
+        # 今シーズンの成績（大きな数字）と、過去3年＋今シーズンの表・推移をまとめて見る（2026-12-17）
+        mine = pd.DataFrame()
+        if df_season is not None and not df_season.empty:
+            mine = df_season[df_season['選手名_key'] == normalize_name(batter)].sort_values('打席', ascending=False)
+        years = batter_years(get_player_career(df_career, batter), mine)
+        if years.empty:
+            st.caption('年度別の成績データが見つかりません。')
+        else:
+            now = years[years['年度'] == CURRENT_SEASON]
+            if not now.empty:
+                render_season_metrics(now.iloc[0])
+            show = years.copy()
+            for c in ('打率', '出塁率', '長打率', 'OPS', 'wOBA'):
+                show[c] = show[c].round(3)
+            for c in ('試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁', '四球', '死球', '三振'):
+                show[c] = show[c].astype('Int64')
+            st.dataframe(show, width='stretch', hide_index=True,
+                         column_config={'年度': st.column_config.NumberColumn(format='%d')})
+            if years['年度'].nunique() >= 2:
+                per_year = years.sort_values('打席').groupby('年度').tail(1).sort_values('年度')
+                st.plotly_chart(plot_career_trend(per_year), width='stretch')
+            note = (f'2023〜2025年は NPB の年度別成績、{CURRENT_SEASON}年は対戦相手別成績（nf3）の合計です。'
+                    'wOBA はどの年も NPB 2026 年の係数で計算し直しているので、年どうしで比べられます。')
+            if years.groupby('年度').size().max() > 1:
+                note += '移籍した年は球団ごとに行が分かれます（グラフと上の数字は打席の多い球団）。'
+            st.caption(note)
 
     with tab_recent:
         # メインページの打者名は一球速報の表記（姓と名の間に空白）なので、正規化した名前で照合する
@@ -484,17 +552,6 @@ def render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_se
             st.dataframe(df_r, width='stretch')
             st.caption('打率・得点期待値は標本数が少ない（打席5未満）場合 N/A になります。')
 
-    with tab_career:
-        career = get_player_career(df_career, batter)
-        if career.empty:
-            st.caption('過去成績データが見つかりません。')
-        else:
-            df_show = career[['年度','所属球団','試合','打席','打率','出塁率','長打率','OPS',
-                              '本塁打','打点','盗塁']].reset_index(drop=True)
-            st.dataframe(df_show, width='stretch')
-            if len(career) >= 2:
-                st.plotly_chart(plot_career_trend(career), width='stretch')
-
 
 # ============================================================
 # 今シーズンの成績（個人・一覧）
@@ -506,22 +563,15 @@ PITCHER_LB_COLS = ['選手名', '球団', '腕', '試合', '先発', '救援', '
 LOWER_IS_BETTER = {'防御率', 'FIP', 'WHIP', 'BB%'}
 
 
-def render_season_batting(batter, df_season):
-    """選んだ打者の今シーズン通算（対戦相手別成績の合計）"""
-    key  = normalize_name(batter)
-    mine = df_season[df_season['選手名_key'] == key].sort_values('打席', ascending=False)
-    if mine.empty:
-        st.caption(f'{batter} の{CURRENT_SEASON}年成績データがありません。')
-        return
-
-    r = mine.iloc[0]
-
+def render_season_metrics(r: pd.Series) -> None:
+    """今シーズンの打撃成績を大きな数字で表示する（batter_years の1行）"""
     def rate(name):
-        return 'N/A' if name not in r.index or pd.isna(r[name]) else f'{r[name]:.3f}'
+        return 'N/A' if pd.isna(r.get(name)) else f'{r[name]:.3f}'
 
     def cnt(name):
-        return _int_str(r[name]) if name in r.index else 'N/A'
+        return 'N/A' if pd.isna(r.get(name)) else _int_str(r[name])
 
+    st.markdown(f'**{CURRENT_SEASON}年**')
     a1, a2, a3, a4 = st.columns(4)
     a1.metric('打率', rate('打率'))
     a2.metric('出塁率', rate('出塁率'))
@@ -529,21 +579,9 @@ def render_season_batting(batter, df_season):
     a4.metric('OPS', rate('OPS'))
     b1, b2, b3, b4 = st.columns(4)
     b1.metric('wOBA', rate('wOBA'))
-    b2.metric('本塁打', cnt('本塁'))
+    b2.metric('本塁打', cnt('本塁打'))
     b3.metric('打点', cnt('打点'))
     b4.metric('盗塁', cnt('盗塁'))
-
-    cols = ['球団', '試合', '打席', '打数', '安打', '2B', '3B', '本塁', '打点', '盗塁',
-            '四球', '死球', '三振', '打率', '出塁率', '長打率', 'OPS', 'wOBA']
-    d = mine[[c for c in cols if c in mine.columns]].copy()
-    for c in ('打率', '出塁率', '長打率', 'OPS', 'wOBA'):
-        if c in d.columns:
-            d[c] = d[c].round(3)
-    st.dataframe(d.reset_index(drop=True), width='stretch')
-    note = f'{CURRENT_SEASON}年の対戦相手別成績（nf3）を合計した通算です。'
-    if len(mine) > 1:
-        note += '移籍した選手は球団ごとに行が分かれ、上の指標は打席数の多い球団のものです。'
-    st.caption(note)
 
 
 def render_season_leaderboard(df_season, df_pitchers):
@@ -627,7 +665,7 @@ def render_season_leaderboard(df_season, df_pitchers):
 # ============================================================
 # 選手成績ページ: 打者・投手の成績を選んで閲覧する
 # ============================================================
-def page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_season=None):
+def page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_season=None, type_model=None):
     st.title('👥 選手成績')
     st.caption('打者・投手を選んで成績を閲覧できます。')
     st.divider()
@@ -669,7 +707,7 @@ def page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_seas
         st.caption(f'所属球団は{CURRENT_SEASON}年の成績（nf3）の球団です（移籍した選手は打席の多い方）。')
 
     with tab_pit:
-        render_pitcher_stats(df_pitchers, None, key_prefix='players_pitcher')
+        render_pitcher_stats(df_pitchers, None, key_prefix='players_pitcher', type_model=type_model)
 
     with tab_lb:
         render_season_leaderboard(df_season, df_pitchers)
@@ -964,7 +1002,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     render_batter_stats(batter, df_woba, df_career, df_team_batting_stats, df_season)
 
     # ---- 投手の成績 ----
-    page_pitcher_section(df_pitchers, opponent)
+    page_pitcher_section(df_pitchers, opponent, type_model)
 
 
 # ============================================================
@@ -1185,9 +1223,9 @@ def page_validation():
             st.caption(f"学習 {int(r['学習試合'])} 試合 → テスト {int(r['テスト試合'])} 試合・{int(r['テスト打席']):,} 打席"
                        f"（作成日 {r['作成日']}）")
 
-    c1, c2, c3 = st.columns([3, 2, 2])
-    with c1:
-        sel = st.pills('比べるモデル', methods, selection_mode='multi', default=methods, key=f'val_methods_{test}') or []
+    # モデル名のボタンは横幅が要るので1行使う（列に入れると見切れて隣と重なる）
+    sel = st.pills('比べるモデル', methods, selection_mode='multi', default=methods, key=f'val_methods_{test}') or []
+    c2, c3 = st.columns([3, 2])
     with c2:
         target = st.radio('何を当てるか', list(VALIDATION_TARGETS), format_func=VALIDATION_TARGETS.get, key='val_target')
     with c3:
@@ -1543,7 +1581,7 @@ def main():
                   df_team_batting_stats, df_situational_stats, df_pitchers, df_season, type_model)
     else:
         # 選手成績ページは、試合データ（PBP）が未取得でも打者・投手の成績を閲覧できる
-        page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_season)
+        page_players(df_woba, df_career, df_team_batting_stats, df_pitchers, df_season, type_model)
 
 
 if __name__ == '__main__':

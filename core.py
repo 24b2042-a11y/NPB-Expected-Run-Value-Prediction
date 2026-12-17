@@ -774,6 +774,7 @@ def build_model_from_dfs(dfs: list[pd.DataFrame], batter_df: pd.DataFrame, stats
             # 機械学習のモデル（ml.py）はアプリで別にキャッシュして作るので、材料だけ持たせておく
             type_model['runs'], type_model['re24'], type_model['players'] = df_runs, re24, df_players
             type_model['re24_now'] = re24_now   # 今季だけの RE24（比較の表示用）
+            type_model['yearly'] = build_yearly_stats(df_runs, past_runs)   # 選手成績ページの年度別成績
     else:
         re24 = pd.DataFrame(
             np.full((3, 8), np.nan),
@@ -898,6 +899,97 @@ MIN_PA_FOR_THRESHOLD = 100   # タイプの境目（中央値）を決めると�
 WOBA_VALUE = {'BB': WOBA_W['BB'], 'HBP': WOBA_W['HBP'], '1B': WOBA_W['S'],
               '2B': WOBA_W['D'], '3B': WOBA_W['T'], 'HR': WOBA_W['HR']}
 FASTBALLS = ('ストレート', 'ツーシーム', 'シュート')
+
+
+def build_yearly_stats(df_runs: pd.DataFrame, past_runs: pd.DataFrame | None) -> pd.DataFrame:
+    """
+    年 × 役割（打者・投手）× 選手ID の成績を、プレーバイプレー（2023〜2025年の NPB 公式 ＋ 今シーズンの一球速報）から集計する。
+    選手成績ページで「過去3年と今シーズン」を同じ基準で並べるのに使う（2026-12-17）。
+    wOBA の係数はどの年も NPB 2026 年の値（WOBA_W）なので、年どうしで比べられる。
+    Returns: 年, 役割, 選手ID, 打席, 打数, 安打, 二塁打, 三塁打, 本塁打, 四球, 死球, 三振, woba_num, woba_den
+    """
+    d = pool_runs(df_runs, past_runs)
+    if '結果' not in d.columns:
+        d = add_result_columns(d)
+    d = add_woba_columns(d)
+    r = d['結果']
+    d['n_ab'] = (~r.isin(['BB', 'IBB', 'HBP', 'SF', 'SAC', 'UNKNOWN'])).astype(int)
+    for k, codes in {'n_h': ['1B', '2B', '3B', 'HR'], 'n_2b': ['2B'], 'n_3b': ['3B'], 'n_hr': ['HR'],
+                     'n_bb': ['BB', 'IBB'], 'n_hbp': ['HBP'], 'n_so': ['SO']}.items():
+        d[k] = r.isin(codes).astype(int)
+    d['n_pa'] = 1
+    cols = {'n_pa': '打席', 'n_ab': '打数', 'n_h': '安打', 'n_2b': '二塁打', 'n_3b': '三塁打', 'n_hr': '本塁打',
+            'n_bb': '四球', 'n_hbp': '死球', 'n_so': '三振', 'woba_num': 'woba_num', 'woba_den': 'woba_den'}
+    out = []
+    for role, col in (('打者', '打者ID'), ('投手', '投手ID')):
+        x = d[d[col].notna()]
+        g = x.groupby(['年', x[col].astype(str)])[list(cols)].sum().rename(columns=cols).reset_index()
+        g = g.rename(columns={col: '選手ID'})
+        g.insert(1, '役割', role)
+        out.append(g)
+    return pd.concat(out, ignore_index=True)
+
+
+def batter_years(career: pd.DataFrame, season_rows: pd.DataFrame | None, year_now: int = SEASON_NOW) -> pd.DataFrame:
+    """
+    打者の年度別成績（過去の stats_YYYY.csv ＋ 今シーズンの nf3 通算）を1つの表にする（2026-12-17）。
+    wOBA はどの年も同じ式・同じ係数（WOBA_W = NPB 2026）で計算し直す:
+      wOBA = (0.726×四球 + 0.735×死球 + 0.889×単打 + 1.360×二塁打 + 1.858×三塁打 + 2.164×本塁打) / (打席 − 犠打)
+      （過去の成績表には敬遠の列がないため、四球に敬遠を含めたまま数える）
+    """
+    rows = []
+    if career is not None and not career.empty:
+        c = career[career['年度'] < year_now].copy()
+        rows.append(c.rename(columns={'所属球団': '球団'}))
+    if season_rows is not None and not season_rows.empty:
+        s = season_rows.rename(columns={'2B': '二塁打', '3B': '三塁打', '本塁': '本塁打'}).copy()
+        s['年度'] = year_now
+        rows.append(s)
+    if not rows:
+        return pd.DataFrame()
+    d = pd.concat(rows, ignore_index=True)
+    num = ['試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁', '四球', '死球', '三振', '犠打', '犠飛']
+    for c in num:
+        d[c] = pd.to_numeric(d[c], errors='coerce') if c in d.columns else np.nan
+    f = d[num].fillna(0)
+    single = f['安打'] - f['二塁打'] - f['三塁打'] - f['本塁打']
+    woba_num = (WOBA_W['BB'] * f['四球'] + WOBA_W['HBP'] * f['死球'] + WOBA_W['S'] * single
+                + WOBA_W['D'] * f['二塁打'] + WOBA_W['T'] * f['三塁打'] + WOBA_W['HR'] * f['本塁打'])
+    den = f['打席'] - f['犠打']
+    obp_den = f['打数'] + f['四球'] + f['死球'] + f['犠飛']
+    tb = f['安打'] + f['二塁打'] + 2 * f['三塁打'] + 3 * f['本塁打']
+    with np.errstate(divide='ignore', invalid='ignore'):
+        d['打率'] = np.where(f['打数'] > 0, f['安打'] / f['打数'], np.nan)
+        d['出塁率'] = np.where(obp_den > 0, (f['安打'] + f['四球'] + f['死球']) / obp_den, np.nan)
+        d['長打率'] = np.where(f['打数'] > 0, tb / f['打数'], np.nan)
+        d['wOBA'] = np.where(den > 0, woba_num / den, np.nan)
+    d['OPS'] = d['出塁率'] + d['長打率']
+    d['球団'] = d['球団'].astype(str).str.replace('\u3000', '', regex=False)
+    d['年度'] = pd.to_numeric(d['年度'], errors='coerce').astype(int)
+    d = d[d['打席'].fillna(0) > 0]   # 打席のない行（守備・代走だけの球団など）は除く
+    cols = ['年度', '球団', '試合', '打席', '打数', '安打', '二塁打', '三塁打', '本塁打', '打点', '盗塁',
+            '四球', '死球', '三振', '打率', '出塁率', '長打率', 'OPS', 'wOBA']
+    return d[cols].sort_values(['年度', '打席'], ascending=[True, False]).reset_index(drop=True)
+
+
+def pitcher_years(yearly: pd.DataFrame | None, pitcher_id) -> pd.DataFrame:
+    """
+    投手の年度別成績（build_yearly_stats の投手の行）。プレーバイプレーから数えた被打撃成績（2026-12-17）。
+      K% = 三振 / 対戦打者、BB% = 四球（敬遠を含む）/ 対戦打者、被打率 = 被安打 / 打数
+      被wOBA = 打者の wOBA と同じ式（係数 NPB 2026）
+    """
+    if yearly is None or yearly.empty or pitcher_id is None:
+        return pd.DataFrame()
+    d = yearly[(yearly['役割'] == '投手') & (yearly['選手ID'] == str(pitcher_id))].sort_values('年').copy()
+    if d.empty:
+        return pd.DataFrame()
+    with np.errstate(divide='ignore', invalid='ignore'):
+        d['K%'] = d['三振'] / d['打席'] * 100
+        d['BB%'] = d['四球'] / d['打席'] * 100
+        d['被打率'] = np.where(d['打数'] > 0, d['安打'] / d['打数'], np.nan)
+        d['被wOBA'] = np.where(d['woba_den'] > 0, d['woba_num'] / d['woba_den'], np.nan)
+    d = d.rename(columns={'年': '年度', '打席': '対戦打者', '安打': '被安打', '本塁打': '被本塁打'})
+    return d[['年度', '対戦打者', '被安打', '被本塁打', '三振', '四球', '死球', 'K%', 'BB%', '被打率', '被wOBA']].reset_index(drop=True)
 
 
 def add_woba_columns(df: pd.DataFrame) -> pd.DataFrame:
