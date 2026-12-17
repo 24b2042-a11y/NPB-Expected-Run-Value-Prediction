@@ -1198,7 +1198,8 @@ VALIDATION_METHOD_NOTES = {
 
 
 @st.cache_data(show_spinner=False)
-def load_validation(name: str, code_version: str = CODE_VERSION) -> pd.DataFrame | None:
+def load_validation(name: str, stamp: str) -> pd.DataFrame | None:
+    """検証用の表。stamp（ファイルの大きさと更新時刻）をキャッシュのキーに入れ、表を作り直したら読み直す"""
     path = os.path.join(VALIDATION_DIR, f'{name}.csv.gz')
     if not os.path.exists(path):
         return None
@@ -1227,7 +1228,8 @@ def page_validation():
         st.info('検証用の表がありません。手元で `python validate.py --export-app` を実行してください（README 参照）。')
         return
     test = st.radio('テスト', avail, format_func=VALIDATION_TESTS.get, key='val_test')
-    df = load_validation(test)
+    vpath = os.path.join(VALIDATION_DIR, f'{test}.csv.gz')
+    df = load_validation(test, f'{os.path.getsize(vpath)}-{os.path.getmtime(vpath)}-{CODE_VERSION}')
     methods = validation_methods(df)
     info_path = os.path.join(VALIDATION_DIR, 'info.csv')
     if os.path.exists(info_path):
