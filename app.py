@@ -1189,13 +1189,11 @@ VALIDATION_TESTS = {
     'early-season': '開幕直後（最初の約10%で学習 → 残り90%を予測）',
 }
 VALIDATION_METHOD_NOTES = {
-    'RE24のみ': 'アウト・走者の24場面ごとの平均得点だけ（基準。打者・投手を考えない）',
-    'ポスターの式': 'RE24 × 打者の wOBA ÷ リーグ平均。wOBA は対戦球団別の成績を打者全体の wOBA へ C=20 打席分寄せる（研究発表ポスターの式）',
-    '式（2026年だけ）': 'RE24 ＋ k ×（打者 wOBA ＋ 投手補正 ＋ タイプの相性 − リーグ平均）。選手の実力は 2026年の打席だけ',
-    '式（＋過去の成績）': '同じ式で、選手の実力に 2023〜2025年の打席を足す（1年前 × 0.5、2年前 × 0.25、3年前 × 0.125）',
-    'アプリの式': 'さらに RE24・相性・k にも 2023〜2025年の試合を使う（今のアプリの「補正後期待得点」）',
-    'log5': '打者と投手の結果7種類の割合を掛け合わせた確率 × 場面ごとの得点価値（試合シミュレーションの既定）',
-    '機械学習': '勾配ブースティングで出した結果7種類の確率 × 場面ごとの得点価値（今のアプリの「機械学習の期待得点」）',
+    'RE24のみ': 'アウト・走者の24場面ごとの平均得点だけ（基準。打者・投手を考えない「何もしない場合」の物差し）',
+    '勾配ブースティング': '決定木を少しずつ足して誤差を減らすモデル（HistGradientBoosting。今のアプリの「機械学習の期待得点」）',
+    '多項ロジスティック回帰': '特徴量の重み付き和から7種類の確率を出す、いちばん単純なモデル（特徴量は標準化）',
+    'ランダムフォレスト': '打席を選び直して作った決定木 200 本の多数決の平均',
+    'ニューラルネットワーク': '多層パーセプトロン（64→32 個のニューロン、特徴量は標準化、早期終了）',
 }
 
 
@@ -1207,9 +1205,9 @@ def load_validation(name: str, code_version: str = CODE_VERSION) -> pd.DataFrame
     return pd.read_csv(path, encoding='utf-8-sig', dtype={'game_id': str, '打者ID': str})
 
 
-def _verdict(row) -> str:
-    """95%区間から、基準（RE24のみ）との差の判定"""
-    if row['予測方法'] == 'RE24のみ':
+def _verdict(row, base: str = 'RE24のみ') -> str:
+    """95%区間から、基準との差の判定"""
+    if row['予測方法'] == base:
         return '基準'
     if row['95%区間 上限'] < 0:
         return '◎ 基準より良い'
@@ -1220,8 +1218,10 @@ def _verdict(row) -> str:
 
 def page_validation():
     st.title('✅ 予測の検証')
-    st.caption('学習に使っていない試合で、いくつかの予測方法の予測と実際の結果を比べます。'
-               'どの方法も、テストより前の試合（と 2023〜2025年のデータ）だけで作っています。')
+    st.caption('学習に使っていない試合で、機械学習モデルの予測と実際の結果を比べます。'
+               'どのモデルも同じ特徴量（打者・投手の結果の割合、クラスター、アウト・走者、左右など）で'
+               '1打席の結果7種類の確率を学習し、期待得点 = RE24 ＋ Σ 確率 × 場面ごとの得点価値 とします。'
+               '学習はテストより前の試合と 2023〜2025年の試合だけです。')
     avail = [k for k in VALIDATION_TESTS if os.path.exists(os.path.join(VALIDATION_DIR, f'{k}.csv.gz'))]
     if not avail:
         st.info('検証用の表がありません。手元で `python validate.py --export-app` を実行してください（README 参照）。')
@@ -1237,34 +1237,41 @@ def page_validation():
             st.caption(f"学習 {int(r['学習試合'])} 試合 → テスト {int(r['テスト試合'])} 試合・{int(r['テスト打席']):,} 打席"
                        f"（作成日 {r['作成日']}）")
 
-    c1, c2 = st.columns([3, 2])
+    c1, c2, c3 = st.columns([3, 2, 2])
     with c1:
-        sel = st.pills('比べる予測方法', methods, selection_mode='multi', default=methods, key=f'val_methods_{test}') or []
+        sel = st.pills('比べるモデル', methods, selection_mode='multi', default=methods, key=f'val_methods_{test}') or []
     with c2:
         target = st.radio('何を当てるか', list(VALIDATION_TARGETS), format_func=VALIDATION_TARGETS.get, key='val_target')
-    with st.expander('予測方法と指標の説明'):
-        st.dataframe(pd.DataFrame({'予測方法': list(VALIDATION_METHOD_NOTES), '内容': list(VALIDATION_METHOD_NOTES.values())}),
+    with c3:
+        base = st.selectbox('比べる基準', methods, index=methods.index('RE24のみ') if 'RE24のみ' in methods else 0,
+                            key=f'val_base_{test}',
+                            help='「RE24のみ」で機械学習に意味があるか、モデルを選ぶとモデルどうしの差が偶然かどうかを確かめられる')
+    with st.expander('モデルと指標の説明'):
+        st.dataframe(pd.DataFrame({'モデル': list(VALIDATION_METHOD_NOTES), '内容': list(VALIDATION_METHOD_NOTES.values())}),
                      hide_index=True, width='stretch')
         st.markdown(
             '- **打席の得点価値（ΔRE）** = 打席後の場面の RE24 − 打席前の場面の RE24 ＋ その打席で入った得点。打者1人の打席の価値\n'
             '- **イニング終了までの得点（runs_after）** = その打席からイニングの終わりまでに入った得点（後の打者の分も含む）\n'
-            '- **RMSE** = √(平均((実際 − 予測)²))。小さいほど良い。1打席の結果は偶然の影響が大きいので、どの方法でも差は小さい\n'
-            '- **基準との差** = RMSE − 「RE24のみ」の RMSE。マイナスなら基準より良い。**95%区間**は試合を選び直して計算した範囲で、'
-            '区間全体がマイナスなら「偶然ではなく良い」と言える\n'
+            '- **RMSE** = √(平均((実際 − 予測)²))。小さいほど良い。1打席の結果は偶然の影響が大きいので、どのモデルでも差は小さい\n'
+            '- **基準との差** = RMSE − 基準（既定は「RE24のみ」）の RMSE。マイナスなら基準より良い。**95%区間**は試合を選び直して'
+            '計算した範囲で、区間全体がマイナスなら「偶然ではなく良い」と言える\n'
             '- **平均誤差** = 平均(予測 − 実際)。プラスなら多めに予測している\n'
-            '- **log loss** = −平均(log 実際に起きた結果の確率)。結果の確率を出す方法（log5・機械学習）だけ。小さいほど良い')
+            '- **log loss** = −平均(log 実際に起きた結果の確率)。結果7種類の確率がどれだけ当たっているか。小さいほど良い')
     if not sel:
-        st.warning('予測方法を1つ以上選んでください。')
+        st.warning('モデルを1つ以上選んでください。')
         return
-    shown = sel if 'RE24のみ' in sel else ['RE24のみ'] + sel
+    shown = sel if base in sel else [base] + sel
 
     tab1, tab2, tab3, tab4 = st.tabs(['📋 精度の比較', '📈 予測と実際', '🔍 試合ごと', '👤 打者ごと'])
     with tab1:
-        res = compare_methods(df, shown, target)
-        res.insert(1, '判定', res.apply(_verdict, axis=1))
+        res = compare_methods(df, shown, target, base=base)
+        res.insert(1, '判定', res.apply(lambda r: _verdict(r, base), axis=1))
         best = res[res['予測方法'] != 'RE24のみ'].iloc[0]
-        st.markdown(f"**最もよく当たったのは「{best['予測方法']}」**（RMSE {best['RMSE']:.4f}、"
-                    f"基準との差 {best['基準との差']:+.4f}、95%区間 [{best['95%区間 下限']:+.4f}, {best['95%区間 上限']:+.4f}]）")
+        diff_txt = ('比べる基準' if best['予測方法'] == base else f"「{base}」との差 {best['基準との差']:+.4f}")
+        st.markdown(f"**誤差（RMSE）が最も小さかったのは「{best['予測方法']}」**（RMSE {best['RMSE']:.4f}、{diff_txt}）")
+        if res['log loss'].notna().any():
+            bl = res.loc[res['log loss'].idxmin()]
+            st.markdown(f"**結果の確率（log loss）が最もよく当たったのは「{bl['予測方法']}」**（{bl['log loss']:.4f}）")
         st.dataframe(res, hide_index=True, width='stretch', column_config={
             'RMSE': st.column_config.NumberColumn(format='%.4f'),
             '基準との差': st.column_config.NumberColumn(format='%+.4f'),
@@ -1273,7 +1280,7 @@ def page_validation():
             '基準より良い割合': st.column_config.NumberColumn(format='percent'),
             '平均誤差': st.column_config.NumberColumn(format='%+.4f'),
             'log loss': st.column_config.NumberColumn(format='%.4f')})
-        rr = res[res['予測方法'] != 'RE24のみ'].sort_values('基準との差')
+        rr = res[res['予測方法'] != base].sort_values('基準との差')
         fig = go.Figure(go.Bar(
             x=rr['基準との差'], y=rr['予測方法'], orientation='h',
             marker_color=['#2e7d32' if u < 0 else ('#c62828' if lo > 0 else '#9e9e9e')
@@ -1281,7 +1288,7 @@ def page_validation():
             error_x=dict(type='data', symmetric=False, array=rr['95%区間 上限'] - rr['基準との差'],
                          arrayminus=rr['基準との差'] - rr['95%区間 下限'])))
         fig.add_vline(x=0, line_dash='dash', line_color='gray')
-        fig.update_layout(title='「RE24のみ」との RMSE の差（左ほど良い。線は95%区間）', height=60 + 45 * len(rr),
+        fig.update_layout(title=f'「{base}」との RMSE の差（左ほど良い。線は95%区間）', height=80 + 45 * len(rr),
                           xaxis_title='RMSE の差', yaxis=dict(autorange='reversed'), margin=dict(l=10, r=10, t=50, b=40))
         st.plotly_chart(fig, width='stretch')
         st.caption('緑 = 区間全体がマイナス（基準より良い）、赤 = 区間全体がプラス（基準より悪い）、灰色 = 差ははっきりしない。'
@@ -1291,7 +1298,7 @@ def page_validation():
         st.markdown('予測の小さい順に打席を10等分し、区間ごとに「予測の平均」と「実際の平均」を比べます。'
                     '点が斜めの線に乗っていれば、予測の大きさが当たっています。')
         cal_methods = st.multiselect('表示する予測方法', [m for m in shown if m != 'RE24のみ' or target == '得点'],
-                                     default=[m for m in ('アプリの式', '機械学習') if m in shown], key='val_cal')
+                                     default=[m for m in ('勾配ブースティング', '多項ロジスティック回帰') if m in shown], key='val_cal')
         fig = go.Figure()
         lo_hi = []
         for m in cal_methods:
@@ -1316,7 +1323,7 @@ def page_validation():
             st.info('試合を選ぶと、1打席ずつの予測と実際の結果を表示します。')
         else:
             g = df[df['game_id'] == gid]
-            gr = compare_methods(g, shown, target, n_boot=1)[['予測方法', 'RMSE', '基準との差', '平均誤差']]
+            gr = compare_methods(g, shown, target, base=base, n_boot=1)[['予測方法', 'RMSE', '基準との差', '平均誤差']]
             st.markdown('**この試合での誤差**')
             st.dataframe(gr, hide_index=True, width='stretch', column_config={
                 c: st.column_config.NumberColumn(format='%+.4f' if c != 'RMSE' else '%.4f') for c in ('RMSE', '基準との差', '平均誤差')})
@@ -1334,9 +1341,10 @@ def page_validation():
         if pe.empty:
             st.info('条件に合う打者がいません。最低打席を下げてください。')
         else:
-            m_main = st.selectbox('比べる予測方法', [m for m in shown if m != 'RE24のみ'],
-                                  index=[m for m in shown if m != 'RE24のみ'].index('アプリの式')
-                                  if 'アプリの式' in shown else 0, key='val_player_method')
+            cand_m = [m for m in shown if m != 'RE24のみ']
+            m_main = st.selectbox('比べるモデル', cand_m,
+                                  index=cand_m.index('勾配ブースティング') if '勾配ブースティング' in cand_m else 0,
+                                  key='val_player_method')
             pe['実際 − 予測'] = pe['実際'] - pe[m_main]
             fig = px.scatter(pe, x=m_main, y='実際', hover_name='打者', hover_data={'打席': True},
                              labels={m_main: f'予測の合計（{m_main}）', '実際': '実際の合計'})

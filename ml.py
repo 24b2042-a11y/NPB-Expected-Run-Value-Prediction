@@ -40,6 +40,9 @@ FASTBALL_KINDS = ('ストレート', 'ツーシーム', 'シュート')
 BREAKING_KINDS = ('スライダー', 'カーブ', 'カットボール', 'スラーブ', 'スイーパー')
 BATTER_FEATS = {'三振': 'SO', '四死球': 'BB', '本塁打': 'HR', '二三塁打': 'XBH', '単打': '1B'}
 PITCHER_FEATS = ['奪三振', '与四死球', '被本塁打', '球速', '速球の割合', '曲がる球の割合']
+# 比べる機械学習モデル（どれも1打席の結果7種類の確率を、同じ特徴量で予測する。2026-12-17）
+ML_MODELS = {'gb': '勾配ブースティング', 'logit': '多項ロジスティック回帰', 'rf': 'ランダムフォレスト',
+             'mlp': 'ニューラルネットワーク'}
 GB_PARAMS = dict(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=200,
                  l2_regularization=1.0, early_stopping=True, validation_fraction=0.1, random_state=0)
 
@@ -234,9 +237,48 @@ def _context_features(t: pd.DataFrame) -> pd.DataFrame:
 # ============================================================
 # 学習
 # ============================================================
+def make_classifier(kind: str):
+    """
+    結果7種類の確率を出す分類器。kind は ML_MODELS のキー
+      gb   : 勾配ブースティング（HistGradientBoostingClassifier。アプリの既定）
+      logit: 多項ロジスティック回帰（特徴量を標準化。いちばん単純で、係数で説明できる）
+      rf   : ランダムフォレスト（決定木 200 本の平均。葉の最小打席 100）
+      mlp  : ニューラルネットワーク（多層パーセプトロン 64→32、特徴量を標準化、検証用データで早期終了）
+    """
+    from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.neural_network import MLPClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    if kind == 'gb':
+        return HistGradientBoostingClassifier(**GB_PARAMS)
+    if kind == 'logit':
+        return Pipeline([('sc', StandardScaler()), ('m', LogisticRegression(C=1.0, max_iter=2000))])
+    if kind == 'rf':
+        return RandomForestClassifier(n_estimators=200, min_samples_leaf=100, max_features='sqrt',
+                                      n_jobs=-1, random_state=0)
+    if kind == 'mlp':
+        return Pipeline([('sc', StandardScaler()),
+                         ('m', MLPClassifier(hidden_layer_sizes=(64, 32), alpha=1e-3, batch_size=512,
+                                             learning_rate_init=1e-3, max_iter=60, early_stopping=True,
+                                             validation_fraction=0.1, n_iter_no_change=5, random_state=0))])
+    raise ValueError(f'未知のモデル: {kind}')
+
+
+def fit_classifier(kind: str, X: pd.DataFrame, y: pd.Series, sw: pd.Series):
+    """打席ごとの重み sw（過去シーズンは軽く）を付けて学習する"""
+    clf = make_classifier(kind)
+    if hasattr(clf, 'steps'):
+        clf.fit(X, y, m__sample_weight=np.asarray(sw))
+    else:
+        clf.fit(X, y, sample_weight=np.asarray(sw))
+    return clf
+
+
 def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24: pd.DataFrame,
                    dre: pd.Series | None = None, past: pd.DataFrame | None = None,
-                   past_decay: float = PAST_DECAY, past_runs: pd.DataFrame | None = None) -> dict:
+                   past_decay: float = PAST_DECAY, past_runs: pd.DataFrame | None = None,
+                   models: tuple = ('gb',)) -> dict:
     """
     df_runs: calc_runs_after の出力（学習に使う試合。アプリではレギュラーシーズン全試合）
     re24: 同じ試合の RE24（期待得点の基準と ΔRE の計算に使う）
@@ -246,7 +288,6 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
                過去の打席の特徴量（選手の割合）は、その年を除いた打席（今季＋ほかの過去の年）から計算する（その打席自身を使わない）。
                re24 は過去を含めたものを渡す
     """
-    from sklearn.ensemble import HistGradientBoostingClassifier
 
     d = prepare_pa(df_runs, df_players)
     d['dRE'] = (dre.reindex(d.index) if dre is not None else _delta_re(df_runs, re24).reindex(d.index))
@@ -289,7 +330,9 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
         y = pd.concat([y, dp['y']], ignore_index=True)
         sw = pd.concat([sw, dp['_w']], ignore_index=True)
         pool, n_past = pd.concat([d, dp], ignore_index=True), len(dp)
-    clf = HistGradientBoostingClassifier(**GB_PARAMS).fit(X, y, sample_weight=sw)
+    # 分類器（models に複数あれば全部学習する。予測の既定は先頭のモデル）
+    clfs = {k: fit_classifier(k, X, y, sw) for k in models}
+    clf = clfs[models[0]]
 
     # 状況 × 結果 の平均 ΔRE（なければ結果だけの平均。過去シーズンは重み付き）
     pv = pool.dropna(subset=['dRE']).assign(_wd=lambda x: x['_w'] * x['dRE'])
@@ -298,7 +341,7 @@ def build_ml_model(df_runs: pd.DataFrame, df_players: pd.DataFrame | None, re24:
     v_ev = pv.groupby('ev')['_wd'].sum() / pv.groupby('ev')['_w'].sum()
     value = np.array([[[v.get((o, r, e), v_ev.get(e, 0.0)) for e in EVENTS] for r in range(8)] for o in range(3)])
 
-    model.update({'clf': clf, 'columns': list(X.columns), 'value': value, 're24': re24,
+    model.update({'clf': clf, 'clfs': clfs, 'columns': list(X.columns), 'value': value, 're24': re24,
                   'rates': {'b': (rb, nb), 'p': (rp, npp)},
                   'cluster_b_of': _assign(model, rb, 'b'), 'cluster_p_of': _assign(model, rp, 'p'),
                   'n_pa': len(d), 'n_pa_past': n_past})
@@ -330,10 +373,11 @@ def _delta_re(df_runs: pd.DataFrame, re24: pd.DataFrame) -> pd.Series:
 # ============================================================
 # 予測
 # ============================================================
-def predict_proba_frame(model: dict, t: pd.DataFrame) -> np.ndarray:
-    """prepare_pa と同じ列を持つ打席の表 t の、結果7種類の確率（学習データ全体の割合を使う）"""
+def predict_proba_frame(model: dict, t: pd.DataFrame, kind: str | None = None) -> np.ndarray:
+    """prepare_pa と同じ列を持つ打席の表 t の、結果7種類の確率（学習データ全体の割合を使う）。kind でモデルを選ぶ"""
     X = pd.concat([_player_features(t, None, model['lg'], model, model['rates']), _context_features(t)], axis=1)
-    return model['clf'].predict_proba(X[model['columns']])
+    clf = model['clfs'][kind] if kind else model['clf']
+    return clf.predict_proba(X[model['columns']])
 
 
 def matchup_table(model: dict, batter_id, pitcher_id, home: bool, bats=None, arm=None) -> pd.DataFrame:

@@ -614,23 +614,21 @@ def validate_ml(split: str = 'postseason', test_frac: float = 0.2, n_boot: int =
 APP_VALIDATION_DIR = os.path.join(BASE_DIR, 'data', 'validation')
 APP_SPLITS = {'postseason': ('postseason', 0.2), 'season-tail': ('season-tail', 0.2),
               'early-season': ('season-tail', 0.9)}
-POSTER_C = 20   # ポスターの式の収縮定数（対戦球団別 wOBA を打者全体の wOBA へ寄せる打席数）
 
 
-def export_comparison(name: str) -> pd.DataFrame:
+def export_comparison(name: str, models: list[str] | None = None) -> pd.DataFrame:
     """
-    テストの各打席に、いくつかの予測方法の予測を並べた表を作り、data/validation/{name}.csv.gz に保存する。
+    テストの各打席に、機械学習モデルごとの予測を並べた表を作り、data/validation/{name}.csv.gz に保存する（2026-12-17 改訂）。
     name: postseason（ポストシーズン）/ season-tail（シーズン終盤 20%）/ early-season（開幕直後 86試合で学習）
-    予測方法（どれも学習の試合だけで作る。評価の基準の RE24・ΔRE は学習の 2026年の試合の RE24）
-      RE24のみ               : ΔRE = 0、得点 = RE24
-      ポスターの式           : 得点 = RE24 × w / lg、w = (対戦球団別 wOBA の分子 + C × 打者全体の wOBA) / (分母 + C)、C = 20
-      式（2026年だけ）       : 得点 = RE24 + k × (打者 wOBA + 投手補正 + 相性 − lg)
-      式（＋過去の成績）     : 同じ式で、選手の実力に 2023〜2025年の打席を重み付きで足す
-      アプリの式             : さらに RE24・相性・k に過去の試合も使う（今のアプリ）
-      log5 / 機械学習        : 結果7種類の確率 × 状況ごとの平均ΔRE（機械学習は過去の成績・過去の試合も使う）
-    列: 試合・場面・打者・結果と、方法ごとの「{方法}|ΔRE」「{方法}|得点」、確率のある方法は「{方法}|確率」（実際の結果の確率）
+    models: ml.ML_MODELS のキー（gb 勾配ブースティング / logit 多項ロジスティック回帰 / rf ランダムフォレスト /
+            mlp ニューラルネットワーク）。省略すると全部。一部だけ作ったときは、既存の表のほかのモデルの列を残す
+    どのモデルも同じ特徴量（選手の結果の割合・クラスター・アウト・走者・左右など）で1打席の結果7種類の確率を学習し、
+    期待得点 = RE24 + Σ 確率 × 場面ごとの平均ΔRE とする。学習は学習の試合＋2023〜2025年の試合（重み 0.5^年の差）。
+    基準は「RE24のみ」（打者・投手を考えない）。評価の基準の RE24・ΔRE は学習の 2026年の試合の RE24
+    列: 試合・場面・打者・結果と、方法ごとの「{方法}|ΔRE」「{方法}|得点」「{方法}|確率」（実際の結果の確率）
     """
     import ml
+    models = models or list(ml.ML_MODELS)
     split, test_frac = APP_SPLITS[name]
     dfs = load_details_local()
     dates = load_game_dates()
@@ -644,16 +642,13 @@ def export_comparison(name: str) -> pd.DataFrame:
     ss = load_past_stats()
     pr = core.load_past_runs(os.path.join(BASE_DIR, 'data', 'past', 'past_runs.csv.gz'))
     tr_runs = runs[runs['game_id'].astype(int).isin(train_ids)]
-    pooled = core.pool_runs(tr_runs, pr)
-    re24_pool, _ = build_re24(pooled, core.year_weights(pooled))
 
     te = ml.prepare_pa(runs[runs['game_id'].astype(int).isin(test_ids)], pl)
     for c in ('dRE', 'RE', 'runs_after'):
         te[c] = runs.loc[te.index, c]
     te = te.dropna(subset=['dRE', 'RE'])
-    re_pool = re24_pool.values[te['アウト'].astype(int).to_numpy(), te['ri'].to_numpy()]
     out = pd.DataFrame({
-        'game_id': te['game_id'].astype(str), '日付': te['gid'].map(dates),
+        'row': te.index, 'game_id': te['game_id'].astype(str), '日付': te['gid'].map(dates),
         'ホーム': te['home_team_raw'].map(core.normalize_team_name),
         'ビジター': te['away_team_raw'].map(core.normalize_team_name),
         'イニング': te['イニング'], 'アウト': te['アウト'].astype(int),
@@ -664,50 +659,26 @@ def export_comparison(name: str) -> pd.DataFrame:
     out['RE24のみ|ΔRE'] = 0.0
     out['RE24のみ|得点'] = te['RE']
 
-    # ポスターの式（対戦球団別 wOBA を C=20 で打者全体の wOBA へ収縮、乗法型）
-    tw = core.add_woba_columns(core.add_result_columns(tr_runs))
-    tw = tw[tw['打者ID'].notna()]
-    tw['打者ID'] = tw['打者ID'].map(core.normalize_player_id)
-    lg = float(tw['woba_num'].sum() / tw['woba_den'].sum())
-    allw = tw.groupby('打者ID')[['woba_num', 'woba_den']].sum()
-    w_all = (allw['woba_num'] / allw['woba_den']).where(allw['woba_den'] > 0)
-    vs = tw.groupby(['打者ID', '対戦球団'])[['woba_num', 'woba_den']].sum()
-    key = list(zip(te['打者ID'], te['対戦球団']))
-    num_vs = pd.Series([vs['woba_num'].get(k, 0.0) for k in key], index=te.index)
-    den_vs = pd.Series([vs['woba_den'].get(k, 0.0) for k in key], index=te.index)
-    wa = te['打者ID'].map(w_all).fillna(lg)
-    w_poster = (num_vs + POSTER_C * wa) / (den_vs + POSTER_C)
-    out['ポスターの式|得点'] = te['RE'] * w_poster / lg
-    out['ポスターの式|ΔRE'] = te['RE'] * (w_poster / lg - 1)
-
-    # 足し算の式（3通り）
-    variants = {'式（2026年だけ）': (re24, dict()),
-                '式（＋過去の成績）': (re24, dict(past=ss)),
-                'アプリの式': (re24_pool, dict(past=ss, past_runs=pr))}
-    for mname, (r24, kw) in variants.items():
-        tm = core.build_type_model(tr_runs, pl, r24, **kw)
-        tf = core.type_features(te, tm, pl)
-        dre = tm['k'] * (tf['tm_打者'] + tf['tm_投手'] + tf['tm_相性'] - tm['lg'])
-        out[f'{mname}|ΔRE'] = dre
-        out[f'{mname}|得点'] = (re_pool if mname == 'アプリの式' else te['RE']) + dre
-
-    # log5・機械学習（今のアプリと同じく過去の成績・過去の試合も使う。ΔRE の基準は学習の RE24）
-    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'], past=ss, past_runs=pr)
-    lgv = m['lg']
-    b = m['rates']['b'][0].reindex(te['打者ID']).to_numpy(copy=True)
-    p = m['rates']['p'][0].reindex(te['投手ID']).to_numpy(copy=True)
-    b[np.isnan(b).any(axis=1)] = lgv
-    p[np.isnan(p).any(axis=1)] = lgv
-    l5 = b * p / lgv
-    probs = {'log5': l5 / l5.sum(axis=1, keepdims=True), '機械学習': ml.predict_proba_frame(m, te)}
+    m = ml.build_ml_model(tr_runs, pl, re24, dre=tr_runs['dRE'], past=ss, past_runs=pr, models=tuple(models))
     val = m['value'][te['アウト'].astype(int).to_numpy(), te['ri'].to_numpy()]
     yy = te['y'].to_numpy()
-    for mname, pr_ in probs.items():
+    for kind in models:
+        label = ml.ML_MODELS[kind]
+        pr_ = ml.predict_proba_frame(m, te, kind)
         dre = (pr_ * val).sum(axis=1)
-        out[f'{mname}|ΔRE'] = dre
-        out[f'{mname}|得点'] = te['RE'].to_numpy() + dre
-        out[f'{mname}|確率'] = pr_[np.arange(len(yy)), yy]
-    out['リーグ平均|確率'] = lgv[yy]
+        out[f'{label}|ΔRE'] = dre
+        out[f'{label}|得点'] = te['RE'].to_numpy() + dre
+        out[f'{label}|確率'] = pr_[np.arange(len(yy)), yy]
+
+    # 一部のモデルだけ作ったときは、既存の表のほかのモデルの列を残す（同じテストの打席で並んでいるときだけ）
+    path = os.path.join(APP_VALIDATION_DIR, f'{name}.csv.gz')
+    if set(models) != set(ml.ML_MODELS) and os.path.exists(path):
+        old = pd.read_csv(path, encoding='utf-8-sig', dtype={'game_id': str, '打者ID': str})
+        if 'row' in old.columns and len(old) == len(out) and (old['row'].to_numpy() == out['row'].to_numpy()).all():
+            keep = [c for c in old.columns if '|' in c and c not in out.columns
+                    and c.split('|')[0] in ml.ML_MODELS.values()]
+            for c in keep:
+                out[c] = old[c].to_numpy()
 
     os.makedirs(APP_VALIDATION_DIR, exist_ok=True)
     out.to_csv(os.path.join(APP_VALIDATION_DIR, f'{name}.csv.gz'), index=False, encoding='utf-8-sig', float_format='%.5g',
@@ -738,6 +709,8 @@ if __name__ == '__main__':
                     help='--sim でポストシーズンの救援の起用: season（接戦の終盤だけ勝ちパターン）/ short（いつも勝ちパターン）')
     ap.add_argument('--ml', action='store_true', help='機械学習（ml.py）の打席結果の予測を検証する')
     ap.add_argument('--past', action='store_true', help='--ml・--sim で過去シーズン（data/past/season_stats.csv）も使う')
+    ap.add_argument('--models', type=str, default=None,
+                    help='--export-app で作る機械学習モデル（gb,logit,rf,mlp のカンマ区切り。省略すると全部）')
     ap.add_argument('--export-app', nargs='*', choices=list(APP_SPLITS),
                     help='アプリの「予測の検証」ページ用の表を data/validation/ に書き出す（例: --export-app postseason）')
     ap.add_argument('--past-games', action='store_true',
@@ -745,7 +718,7 @@ if __name__ == '__main__':
     args = ap.parse_args()
     if args.export_app is not None:
         for name in (args.export_app or list(APP_SPLITS)):
-            export_comparison(name)
+            export_comparison(name, args.models.split(',') if args.models else None)
         raise SystemExit(0)
     if args.ml and not args.sim:
         print(validate_ml(args.split, args.test_frac, min(args.n_boot, 1000), args.past, args.past_games)
