@@ -39,11 +39,11 @@ CODE_VERSION = hashlib.md5(b''.join(
 )).hexdigest()[:12]
 
 from core import (
-    build_model_from_dfs, predict_type_one, predict_type_all, find_batter_id, team_pitcher_weights,
+    build_model_from_dfs, predict_type_one, find_batter_id, team_pitcher_weights,
     get_player_career, get_player_current_team, get_team_avg_runs_allowed,
     normalize_name, normalize_team_name, build_season_batting,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
-    woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND, PAST_DECAY, load_past_runs,
+    woba_stats, woba_breakdown, RISP_BITS as core_RISP, PAST_DECAY, load_past_runs,
     VALIDATION_TARGETS, validation_methods, compare_methods, calibration_table, player_error_table,
 )
 import game_sim
@@ -281,11 +281,11 @@ def plot_re24_heatmap(re24, highlight_out=None, highlight_runner=None):
 def plot_24_bar(df_all, batter_name, opponent):
     df   = df_all.copy()
     df['場面'] = df['アウト'].astype(str) + 'out / ' + df['ランナー']
-    df_p = df[df['補正後期待得点'].notna()]
+    df_p = df[df['期待得点'].notna()]
     fig  = px.bar(
-        df_p, x='場面', y='補正後期待得点', color='アウト',
+        df_p, x='場面', y='期待得点', color='アウト',
         color_continuous_scale='Blues',
-        text=df_p['補正後期待得点'].round(3),
+        text=df_p['期待得点'].round(3),
         title=f'{batter_name} vs {opponent} — 全 24 場面',
     )
     fig.update_traces(textposition='outside')
@@ -711,7 +711,7 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
         st.error('相性モデルを作れませんでした（打席データに打者ID・投手ID の列がありません）。'
                  '手元で `python scraper.py --refetch` を実行してください。')
         st.stop()
-    lg, k = type_model['lg'], type_model['k']
+    lg = type_model['lg']
     st.caption(f'使用データ: レギュラーシーズン {n_games} 試合 / {n_pa:,} 打席  |  リーグ平均 wOBA: {lg:.3f}')
     st.divider()
 
@@ -805,67 +805,41 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
 
     st.divider()
 
-    # ---- 条件別 wOBA（打者の wOBA を、いまの条件での成績に置き換える） ----
-    st.markdown('**条件別 wOBA**')
-    cond_keys = st.multiselect(
-        '打者 wOBA を絞り込む条件（空にすると全体の wOBA）',
-        ['走者', 'アウト', '得点圏', '対戦球団', 'ホーム/ビジター'], default=['走者', 'アウト'], key='cond_keys')
-    hv = None
-    if 'ホーム/ビジター' in cond_keys:
-        hv = st.radio(f'{batter} のチームは', ['ホーム', 'ビジター'], horizontal=True, key='cond_hv')
+    # ---- ホーム/ビジター（機械学習の特徴量。指定しなければ両方の平均） ----
+    hv_sel = st.radio(f'{batter} のチーム', ['指定しない', 'ホーム', 'ビジター'], horizontal=True, key='cond_hv')
+    hv = None if hv_sel == '指定しない' else hv_sel
 
-    def _conds(o, r):
-        c = {}
-        if '走者' in cond_keys:
-            c['走者'] = r
-        if 'アウト' in cond_keys:
-            c['アウト'] = o
-        if '得点圏' in cond_keys:
-            c['得点圏'] = r in core_RISP
-        if '対戦球団' in cond_keys:
-            c['対戦球団'] = opponent
-        if hv:
-            c['ホーム/ビジター'] = hv
-        return c
+    st.divider()
 
-    cw = conditional_batter_woba(type_model, batter_id, _conds(out, runner)) if cond_keys and batter_id else None
-    if cw:
-        def _lab(k, v):
-            if k == '得点圏':
-                return '得点圏' if v else '得点圏以外'
-            if k == 'アウト':
-                return f'{v}アウト'
-            return f'{v}' if k != '対戦球団' else f'対{v}'
-        cond_txt = '・'.join(_lab(k, v) for k, v in _conds(out, runner).items())
-        st.caption(f"この条件（{cond_txt}）での wOBA {_fmt3(cw['wOBA'])}（{cw['打席']} 打席）を、"
-                   f"全体の wOBA（2023〜2025年の打席も重み付きで足し、リーグ平均へ寄せた値）{cw['全体']:.3f} へ {C_COND} 打席分寄せて **{cw['w']:.3f}** を使います。"
-                   '2026年のデータでは、走者・アウト・得点圏・対戦球団で絞っても予測はほとんど良くなりません'
-                   '（打席が少なく偶然の影響が大きいため）。')
-
-    # ---- 1場面の予測結果（打者タイプ × 投手タイプの相性モデル） ----
+    # ---- 機械学習（勾配ブースティング）による予測（2026-12-17 からメインの予測） ----
     weights = team_w if pitcher == ALL_P else {pitcher: 1.0}
-    res = predict_type_one(re24, type_model, batter_id, weights, out, runner, batter_form, pitcher_form,
-                           cw['w'] if cw else None)
     if batter_id is None:
-        st.warning(f'※ {batter} は一球速報に打席がないため、打者 wOBA はリーグ平均として計算しています。')
+        st.warning(f'※ {batter} は一球速報に打席がないため予測できません。')
+        st.stop()
+    mlm = load_ml_model(type_model, len(type_model['runs']), CODE_VERSION)
+    df_ml = _ml_predict_24(mlm, type_model, batter_id, weights, hv, batter_form, pitcher_form)
+    row = df_ml[(df_ml['アウト'] == out) & (df_ml['ランナー'] == runner)].iloc[0]
+    res = predict_type_one(re24, type_model, batter_id, weights, out, runner, batter_form, pitcher_form)
 
-    st.subheader('📊 予測結果')
+    st.subheader('📊 予測結果（機械学習）')
     m1, m2, m3 = st.columns(3)
-    m1.metric('基礎 RE24', str(res['基礎RE24'] or 'N/A'))
-    m2.metric('対戦 wOBA 予測', f"{res['対戦wOBA予測']:.3f}",
-              help='打者 wOBA ＋ 投手補正 ＋ 相性補正')
-    delta_str = ''
-    if res['補正後期待得点'] is not None and res['基礎RE24'] is not None:
-        delta_str = f"{res['補正後期待得点'] - res['基礎RE24']:+.3f}"
-    m3.metric('補正後期待得点', str(res['補正後期待得点'] if res['補正後期待得点'] is not None else 'N/A'),
-              delta=delta_str)
+    m1.metric('基礎 RE24', f"{row['基礎RE24']:.3f}", help='この場面（アウト・走者）の平均得点。打者・投手を考えない')
+    m2.metric('期待得点', f"{row['機械学習の期待得点']:.3f}",
+              delta=f"{row['機械学習の期待得点'] - row['基礎RE24']:+.3f}",
+              help='この打者がこの場面でこの投手と対戦したときの、イニング終了までの期待得点')
+    m3.metric('この打席の得点価値', f"{row['得点価値']:+.3f}",
+              help='Σ 結果の確率 × その場面でその結果が出たときの得点価値（ΔRE）の平均。プラスなら平均的な打者より得点が入りやすい')
 
     t1, t2, t3 = st.columns(3)
-    text_metric(t1, '打者タイプ', res['打者タイプ'] or '不明', key='bat_type')
+    cb = ml.cluster_of(mlm, '打者', batter_id)
+    text_metric(t1, '打者のタイプ', f"{res['打者タイプ'] or '不明'}／{cb['名前'] if cb else '不明'}", key='bat_type',
+                help='左右 × 長打型/巧打型 ／ k-means で成績の特徴から分けたクラスター')
     if pitcher == ALL_P:
-        text_metric(t2, '投手タイプ', f'{opponent} の投手全体', key='pit_type', help='登板の多さで重み付けした平均')
+        text_metric(t2, '投手のタイプ', f'{opponent} の投手全体', key='pit_type', help='登板の多さで重み付けした平均')
     else:
-        text_metric(t2, '投手タイプ', res['投手タイプ'] or '不明', key='pit_type')
+        cp = ml.cluster_of(mlm, '投手', pitcher)
+        text_metric(t2, '投手のタイプ', f"{res['投手タイプ'] or '不明'}／{cp['名前'] if cp else '不明'}", key='pit_type',
+                    help='左右 × 速球派/技巧派 ／ k-means のクラスター')
     # 相手の投手陣・守備の強さの目安として、相手チームの1試合平均失点を出す
     avg_ra, n_team_games = get_team_avg_runs_allowed(df_team_runs, opponent)
     t3.metric(f'{opponent} の1試合平均失点',
@@ -873,74 +847,51 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
               help=(f'レギュラーシーズン {n_team_games} 試合の平均。相手の投手陣・守備の強さの目安'
                     if n_team_games else 'データなし'))
 
-    # ---- 投手の成績（予測の「投手補正」の元） ----
+    probs = row[[ml.EVENT_LABEL[e] for e in ml.EVENTS]].astype(float)
+    fig_p = go.Figure(go.Bar(x=probs.index, y=probs.values, text=[f'{v:.1%}' for v in probs.values],
+                             textposition='outside', marker_color='#0F4C5C'))
+    fig_p.update_layout(title=f'この打席の結果の確率（{out}アウト・{runner}）', yaxis_tickformat='.0%',
+                        height=300, margin=dict(l=20, r=20, t=50, b=30))
+    st.plotly_chart(fig_p, width='stretch')
+
+    # ---- 計算の内訳（確率 × 場面ごとの得点価値） ----
+    val = mlm['value'][out, RUNNER_MAP.get(runner if runner != '走者なし' else '', 0)]
+    bd = pd.DataFrame({'結果': probs.index, '確率': probs.values, 'その場面での得点価値': val})
+    bd['寄与'] = bd['確率'] * bd['その場面での得点価値']
+    with st.expander('計算の内訳（確率 × その場面での得点価値）'):
+        st.dataframe(bd, hide_index=True, width='stretch', column_config={
+            '確率': st.column_config.NumberColumn(format='percent'),
+            'その場面での得点価値': st.column_config.NumberColumn(format='%+.3f'),
+            '寄与': st.column_config.NumberColumn(format='%+.4f')})
+        st.caption(f"得点価値（ΔRE）= 打席後の場面の RE24 − 打席前の RE24 ＋ その打席で入った得点の、場面 × 結果ごとの平均。"
+                   f"寄与の合計 {bd['寄与'].sum():+.3f} がこの打席の得点価値、RE24 {row['基礎RE24']:.3f} に足したものが期待得点")
+    st.caption('勾配ブースティング（scikit-learn）で、打者・投手の結果の割合（2023〜2025年も重み付き）、左右、アウト・走者、'
+               'ホーム/ビジター、クラスターから1打席の結果7種類の確率を予測しています（学習: 2023〜2026年の約26万打席）。'
+               '「予測の検証」ページで、ほかの機械学習モデルとの比較と実際の結果との比較が見られます。'
+               + ('' if hv else 'ホーム/ビジターは両方の平均です。'))
+
+    # ---- 投手の成績 ----
     if pitcher != ALL_P:
         pr = tp.loc[pitcher]
         velo = f"{pr['速球']:.1f} km/h" if pd.notna(pr['速球']) else '—'
-        st.caption(f"投手 {pr['選手名']}: 対戦打者 {int(pr['対戦打者'])}、被 wOBA {pr['被wOBA']:.3f}"
-                   f"（リーグ平均へ収縮後 {pr['w']:.3f}）、奪三振率 {pr['K%']:.1%}、速球の平均 {velo}")
-
-    # ---- 計算の内訳 ----
-    st.caption(
-        f"対戦 wOBA 予測 = 打者 wOBA {res['打者wOBA']:.3f} ＋ 投手補正 {res['投手補正']:+.3f} "
-        f"＋ 相性補正 {res['相性補正']:+.3f} = **{res['対戦wOBA予測']:.3f}**　"
-        + ("（打者 wOBA は条件別 wOBA）" if cw else
-           f"（打者 wOBA は今季の {res['打者打席']} 打席"
-           + (f"＋2023〜2025年の打席（古い年ほど軽く数えて {res['打者の過去打席']:.0f} 打席分）"
-              if res.get('打者の過去打席', 0) >= 1 else '')
-           + "をリーグ平均へ収縮）")
-    )
-    if res['基礎RE24'] is not None and res['補正後期待得点'] is not None:
-        st.caption(
-            f"補正後期待得点 = RE24 {res['基礎RE24']:.3f} ＋ {k:.2f} × "
-            f"({res['対戦wOBA予測']:.3f} − リーグ平均 {lg:.3f}) = **{res['補正後期待得点']:.3f}**"
-        )
-    with st.expander('打者タイプ × 投手タイプの相性表'):
+        st.caption(f"投手 {pr['選手名']}: 対戦打者 {int(pr['対戦打者'])}、被 wOBA {pr['被wOBA']:.3f}、"
+                   f"奪三振率 {pr['K%']:.1%}、速球の平均 {velo}")
+    with st.expander('参考: 打者タイプ × 投手タイプの相性表'):
         st.caption('数値はタイプ同士の対戦で、打者・投手の実力から期待される wOBA との差（×1000）。'
                    'プラスなら打者有利。打席の少ないマスは 0 に近づけている（ベイズ収縮）。')
         mt = (type_model['matchup'] * 1000).round(1)
         st.dataframe(mt.style.background_gradient(cmap='RdYlGn', vmin=-30, vmax=30), width='stretch')
         st.caption('各マスの打席数')
         st.dataframe(type_model['matchup_n'], width='stretch')
-        pr = type_model['params']
-        st.caption(f"長打型 = ISO {pr['ISO境目']:.3f} 以上（ISO = 長打の余分な塁打 ÷ 打数）。"
+        prm = type_model['params']
+        st.caption(f"長打型 = ISO {prm['ISO境目']:.3f} 以上（ISO = 長打の余分な塁打 ÷ 打数）。"
                    '速球派 = 速球の平均球速と奪三振率の z 値の平均が 0 以上。'
                    '両打の打者は投手の逆側の打席として数える。')
-
-    # ---- 機械学習（打席結果の確率）による予測 ----
-    mlm = load_ml_model(type_model, len(type_model['runs']), CODE_VERSION) if batter_id is not None else None
-    df_ml = None
-    if mlm is not None:
-        st.subheader('🤖 機械学習による予測')
-        df_ml = _ml_predict_24(mlm, type_model, batter_id, weights, hv, batter_form, pitcher_form)
-        row = df_ml[(df_ml['アウト'] == out) & (df_ml['ランナー'] == runner)].iloc[0]
-        g1, g2, g3 = st.columns(3)
-        g1.metric('機械学習の期待得点', f"{row['機械学習の期待得点']:.3f}",
-                  delta=f"{row['機械学習の期待得点'] - row['基礎RE24']:+.3f}",
-                  help='RE24 ＋ Σ 結果の確率 × その場面でその結果が出たときの得点価値（ΔRE）の平均')
-        cb = ml.cluster_of(mlm, '打者', batter_id)
-        text_metric(g2, '打者のクラスター', cb['名前'] if cb else '不明', key='bat_cluster',
-                    help='k-means で成績の特徴から分けたグループ')
-        if pitcher == ALL_P:
-            text_metric(g3, '投手のクラスター', f'{opponent} の投手全体', key='pit_cluster')
-        else:
-            cp = ml.cluster_of(mlm, '投手', pitcher)
-            text_metric(g3, '投手のクラスター', cp['名前'] if cp else '不明', key='pit_cluster')
-        probs = row[[ml.EVENT_LABEL[e] for e in ml.EVENTS]].astype(float)
-        fig_p = go.Figure(go.Bar(x=probs.index, y=probs.values, text=[f'{v:.1%}' for v in probs.values],
-                                 textposition='outside'))
-        fig_p.update_layout(title=f'この打席の結果の確率（{out}アウト・{runner}）', yaxis_tickformat='.0%',
-                            height=300, margin=dict(l=20, r=20, t=50, b=30))
-        st.plotly_chart(fig_p, width='stretch')
-        st.caption('勾配ブースティング（scikit-learn）で、打者・投手の成績、左右、アウト・走者、ホーム/ビジター、'
-                   'クラスターから1打席の結果7種類の確率を予測しています。2026年のデータでは、上の足し算の式より'
-                   '打席の得点価値の予測誤差が小さくなりました（README「機械学習」）。'
-                   + ('' if hv else 'ホーム/ビジターは両方の平均です。'))
-        with st.expander('クラスター（k-means）の中身'):
-            for role, c in (('打者', mlm['cluster_b']), ('投手', mlm['cluster_p'])):
-                sil = c['silhouette'][c['k']]
-                st.caption(f"{role}: {c['k']} グループ（シルエット係数 {sil:.2f}。0.2 前後なのでグループの境目ははっきりしない）")
-                st.dataframe(c['centers'].round(3), width='stretch')
+    with st.expander('参考: クラスター（k-means）の中身'):
+        for role, c in (('打者', mlm['cluster_b']), ('投手', mlm['cluster_p'])):
+            sil = c['silhouette'][c['k']]
+            st.caption(f"{role}: {c['k']} グループ（シルエット係数 {sil:.2f}。0.2 前後なのでグループの境目ははっきりしない）")
+            st.dataframe(c['centers'].round(3), width='stretch')
 
     # ---- 対戦球団ごとの実測打率・得点期待値（状況別ではない） ----
     row = filter_team_batting_stats_by_batter(df_team_batting_stats, batter)
@@ -986,22 +937,16 @@ def page_main(re24, counts, df_woba, league_avg, n_games, n_pa, df_career, df_te
     # ---- 全24場面 ----
     vs_label = opponent if pitcher == ALL_P else f"{opponent}・{tp.loc[pitcher, '選手名']}"
     st.subheader(f'📋 {batter} vs {vs_label} — 全 24 場面')
-    w_fn = ((lambda o, r: conditional_batter_woba(type_model, batter_id, _conds(o, r))['w'])
-            if cond_keys and batter_id else None)
-    df_all = predict_type_all(re24, type_model, batter_id, weights, batter_form, pitcher_form, w_fn)
+    df_show = df_ml[['アウト', 'ランナー', '基礎RE24', '機械学習の期待得点', '得点価値']
+                    + [ml.EVENT_LABEL[e] for e in ml.EVENTS]].rename(columns={'機械学習の期待得点': '期待得点'})
     tab_chart, tab_table = st.tabs(['グラフ', 'テーブル'])
     with tab_chart:
-        st.plotly_chart(plot_24_bar(df_all, batter, vs_label), width='stretch')
+        st.plotly_chart(plot_24_bar(df_show, batter, vs_label), width='stretch')
     with tab_table:
-        df_show = df_all[['アウト','ランナー','打者wOBA','投手補正','相性補正','対戦wOBA予測','基礎RE24','補正後期待得点']].copy()
-        grad = ['基礎RE24', '補正後期待得点']
-        if df_ml is not None:
-            df_show['機械学習の期待得点'] = df_ml['機械学習の期待得点'].round(3).to_numpy()
-            grad.append('機械学習の期待得点')
         st.dataframe(
-            df_show.style.background_gradient(
-                subset=grad, cmap='RdYlGn', vmin=0,
-            ),
+            df_show.style.background_gradient(subset=['基礎RE24', '期待得点'], cmap='RdYlGn', vmin=0)
+            .format({c: '{:.3f}' for c in ['基礎RE24', '期待得点']} | {'得点価値': '{:+.3f}'}
+                    | {ml.EVENT_LABEL[e]: '{:.1%}' for e in ml.EVENTS}),
             width='stretch', height=600,
         )
         st.download_button(
@@ -1566,8 +1511,8 @@ def main():
         st.session_state['current_page'] = page
 
         st.divider()
-        st.caption('一球速報から計算した RE24 に、打者・投手の実力と打者タイプ × 投手タイプの相性を足して、'
-                   '場面ごとの期待得点を推定します。')
+        st.caption('一球速報（2023〜2026年）で学習した機械学習で、1打席の結果の確率を予測し、'
+                   '場面ごとの期待得点（RE24 ＋ 打席の得点価値）を推定します。')
 
     current = st.session_state['current_page']
 
