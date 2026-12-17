@@ -1471,3 +1471,71 @@ def conditional_batter_woba(model: dict, batter_id, conds: dict, c: float = C_CO
     num, den = float(d['woba_num'].sum()), float(d['woba_den'].sum())
     return {'w': (num + c * base) / (den + c), 'wOBA': num / den if den else np.nan,
             '打席': int(den), '全体': base}
+
+
+# ============================================================
+# 予測の検証（アプリの「予測の検証」ページ。validate.py --export-app の表を集計する。2026-12-17）
+# ============================================================
+VALIDATION_TARGETS = {'ΔRE': '打席の得点価値（ΔRE）', '得点': 'イニング終了までの得点（runs_after）'}
+
+
+def validation_methods(df: pd.DataFrame) -> list[str]:
+    """表に入っている予測方法の名前（列「{方法}|ΔRE」から）"""
+    return [c.split('|')[0] for c in df.columns if c.endswith('|ΔRE')]
+
+
+def compare_methods(df: pd.DataFrame, methods: list[str], target: str = 'ΔRE', base: str = 'RE24のみ',
+                    n_boot: int = 500, seed: int = 0) -> pd.DataFrame:
+    """
+    予測方法ごとの誤差の比較。target は 'ΔRE'（打席の得点価値）か '得点'（イニング終了までの得点）。
+      RMSE      = √(平均((実際 − 予測)²))。小さいほど良い
+      基準との差 = RMSE − 基準（RE24のみ）の RMSE。マイナスなら基準より良い
+      95%区間   = 試合単位のブートストラップ（テストの試合を重複ありで選び直して n_boot 回計算）
+      改善の割合 = ブートストラップで基準より良かった割合
+      平均誤差   = 平均(予測 − 実際)。プラスなら多めに予測している
+      log loss  = −平均(log 実際の結果の確率)。結果の確率を出す方法だけ。小さいほど良い
+    """
+    rng = np.random.default_rng(seed)
+    y = df[target].to_numpy(dtype=float)
+    games = df['game_id'].astype(str).to_numpy()
+    uniq, gidx = np.unique(games, return_inverse=True)
+    boot = rng.integers(0, len(uniq), size=(n_boot, len(uniq)))
+    cnt = np.bincount(gidx, minlength=len(uniq)).astype(float)
+    n_b = cnt[boot].sum(axis=1)
+
+    def _rmse_boot(e2):
+        s = np.bincount(gidx, weights=e2, minlength=len(uniq))
+        return np.sqrt(s[boot].sum(axis=1) / n_b)
+
+    base_e2 = (y - df[f'{base}|{target}'].to_numpy(dtype=float)) ** 2
+    base_rmse, base_b = float(np.sqrt(base_e2.mean())), _rmse_boot(base_e2)
+    rows = []
+    for m in methods:
+        pred = df[f'{m}|{target}'].to_numpy(dtype=float)
+        e2 = (y - pred) ** 2
+        rmse = float(np.sqrt(e2.mean()))
+        d_b = _rmse_boot(e2) - base_b
+        prob_col = f'{m}|確率'
+        rows.append({'予測方法': m, 'RMSE': rmse, '基準との差': rmse - base_rmse,
+                     '95%区間 下限': float(np.percentile(d_b, 2.5)), '95%区間 上限': float(np.percentile(d_b, 97.5)),
+                     '基準より良い割合': float((d_b < 0).mean()) if m != base else np.nan,
+                     '平均誤差': float((pred - y).mean()),
+                     'log loss': (float(-np.log(np.clip(df[prob_col].to_numpy(dtype=float), 1e-12, 1)).mean())
+                                  if prob_col in df.columns else np.nan)})
+    return pd.DataFrame(rows).sort_values('RMSE').reset_index(drop=True)
+
+
+def calibration_table(df: pd.DataFrame, method: str, target: str = 'ΔRE', n_bins: int = 10) -> pd.DataFrame:
+    """予測値の小さい順に n_bins 等分し、区間ごとの予測の平均と実際の平均（予測が当たっていれば同じになる）"""
+    d = pd.DataFrame({'予測': df[f'{method}|{target}'].astype(float), '実際': df[target].astype(float)}).dropna()
+    d['区間'] = pd.qcut(d['予測'].rank(method='first'), n_bins, labels=False) + 1
+    return d.groupby('区間').agg(予測の平均=('予測', 'mean'), 実際の平均=('実際', 'mean'), 打席=('実際', 'size')).reset_index()
+
+
+def player_error_table(df: pd.DataFrame, methods: list[str], min_pa: int = 30) -> pd.DataFrame:
+    """打者ごとに、テストの打席の実際の ΔRE の合計と、各方法の予測の合計（予測より打った/打てなかった選手が分かる）"""
+    g = df.groupby(['打者ID', '打者'])
+    out = g.agg(打席=('ΔRE', 'size'), 実際=('ΔRE', 'sum'))
+    for m in methods:
+        out[m] = g[f'{m}|ΔRE'].sum()
+    return out[out['打席'] >= min_pa].reset_index().sort_values('打席', ascending=False)

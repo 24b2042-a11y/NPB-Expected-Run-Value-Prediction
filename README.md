@@ -264,3 +264,18 @@ python past_data.py                             # 選手IDの対応と、年 × 
   RE24・係数 k・相性・走者の進み方（シミュレーション）・機械学習の学習データに、同じ重み（1年前 × 0.5 …）で加える。
   先発・救援の起用、調子、条件別 wOBA、チームの成績は今季だけで計算する
 - 検証: `python validate.py --ml --past-games`、`--sim --past-games`。`validate.py` の通常の実行でも「[過去d0.5+過去の試合]」を比べる
+
+## 予測の検証ページ（2026-12-17〜）
+
+アプリの「✅ 予測の検証」で、学習に使っていない試合を使って予測方法を比べられる。表は手元で作って push する。
+
+```bash
+python validate.py --export-app                 # 3つのテストすべて（各1〜2分）
+python validate.py --export-app postseason      # ポストシーズンだけ（season-tail / early-season も指定できる）
+```
+
+- 出力: `data/validation/{postseason,season-tail,early-season}.csv.gz`（テストの各打席に、各方法の予測を並べた表）と `info.csv`
+- 比べる方法: RE24のみ（基準）/ ポスターの式（RE24 × 対戦球団別 wOBA（C=20）÷ リーグ平均）/ 式（2026年だけ）/
+  式（＋過去の成績）/ アプリの式（＋過去の試合）/ log5 / 機械学習
+- ページ: RMSE と「RE24のみ」との差（試合単位ブートストラップの95%区間）、log loss、予測と実際の比較（10区間）、試合ごと・打者ごとの予測と実際
+- データやモデルを変えたら作り直す（ページに作成日を表示）

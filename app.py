@@ -44,6 +44,7 @@ from core import (
     normalize_name, normalize_team_name, build_season_batting,
     RUNNER_LABEL, RUNNER_MAP, FORM_LEVELS, FORM_RATE, form_of,
     woba_stats, woba_breakdown, RISP_BITS as core_RISP, conditional_batter_woba, C_COND, PAST_DECAY, load_past_runs,
+    VALIDATION_TARGETS, validation_methods, compare_methods, calibration_table, player_error_table,
 )
 import game_sim
 import ml
@@ -1176,6 +1177,181 @@ def _fmt3(v):
     return f'{v:.3f}' if pd.notna(v) else '—'
 
 
+# ============================================================
+# 予測の検証ページ（2026-12-17）
+#   validate.py --export-app で作った data/validation/*.csv.gz（テストの各打席に、各予測方法の予測を並べた表）を読み、
+#   学習に使っていない試合で、どの予測方法がよく当たるかを比べる
+# ============================================================
+VALIDATION_DIR = os.path.join(BASE_DIR, 'data', 'validation')
+VALIDATION_TESTS = {
+    'postseason': 'ポストシーズン（レギュラーシーズンで学習 → CS・日本シリーズを予測）',
+    'season-tail': 'シーズン終盤（シーズン前半〜中盤の80%で学習 → 残り20%を予測）',
+    'early-season': '開幕直後（最初の約10%で学習 → 残り90%を予測）',
+}
+VALIDATION_METHOD_NOTES = {
+    'RE24のみ': 'アウト・走者の24場面ごとの平均得点だけ（基準。打者・投手を考えない）',
+    'ポスターの式': 'RE24 × 打者の wOBA ÷ リーグ平均。wOBA は対戦球団別の成績を打者全体の wOBA へ C=20 打席分寄せる（研究発表ポスターの式）',
+    '式（2026年だけ）': 'RE24 ＋ k ×（打者 wOBA ＋ 投手補正 ＋ タイプの相性 − リーグ平均）。選手の実力は 2026年の打席だけ',
+    '式（＋過去の成績）': '同じ式で、選手の実力に 2023〜2025年の打席を足す（1年前 × 0.5、2年前 × 0.25、3年前 × 0.125）',
+    'アプリの式': 'さらに RE24・相性・k にも 2023〜2025年の試合を使う（今のアプリの「補正後期待得点」）',
+    'log5': '打者と投手の結果7種類の割合を掛け合わせた確率 × 場面ごとの得点価値（試合シミュレーションの既定）',
+    '機械学習': '勾配ブースティングで出した結果7種類の確率 × 場面ごとの得点価値（今のアプリの「機械学習の期待得点」）',
+}
+
+
+@st.cache_data(show_spinner=False)
+def load_validation(name: str, code_version: str = CODE_VERSION) -> pd.DataFrame | None:
+    path = os.path.join(VALIDATION_DIR, f'{name}.csv.gz')
+    if not os.path.exists(path):
+        return None
+    return pd.read_csv(path, encoding='utf-8-sig', dtype={'game_id': str, '打者ID': str})
+
+
+def _verdict(row) -> str:
+    """95%区間から、基準（RE24のみ）との差の判定"""
+    if row['予測方法'] == 'RE24のみ':
+        return '基準'
+    if row['95%区間 上限'] < 0:
+        return '◎ 基準より良い'
+    if row['95%区間 下限'] > 0:
+        return '× 基準より悪い'
+    return '△ 差ははっきりしない'
+
+
+def page_validation():
+    st.title('✅ 予測の検証')
+    st.caption('学習に使っていない試合で、いくつかの予測方法の予測と実際の結果を比べます。'
+               'どの方法も、テストより前の試合（と 2023〜2025年のデータ）だけで作っています。')
+    avail = [k for k in VALIDATION_TESTS if os.path.exists(os.path.join(VALIDATION_DIR, f'{k}.csv.gz'))]
+    if not avail:
+        st.info('検証用の表がありません。手元で `python validate.py --export-app` を実行してください（README 参照）。')
+        return
+    test = st.radio('テスト', avail, format_func=VALIDATION_TESTS.get, key='val_test')
+    df = load_validation(test)
+    methods = validation_methods(df)
+    info_path = os.path.join(VALIDATION_DIR, 'info.csv')
+    if os.path.exists(info_path):
+        inf = pd.read_csv(info_path, encoding='utf-8-sig').set_index('テスト')
+        if test in inf.index:
+            r = inf.loc[test]
+            st.caption(f"学習 {int(r['学習試合'])} 試合 → テスト {int(r['テスト試合'])} 試合・{int(r['テスト打席']):,} 打席"
+                       f"（作成日 {r['作成日']}）")
+
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        sel = st.pills('比べる予測方法', methods, selection_mode='multi', default=methods, key=f'val_methods_{test}') or []
+    with c2:
+        target = st.radio('何を当てるか', list(VALIDATION_TARGETS), format_func=VALIDATION_TARGETS.get, key='val_target')
+    with st.expander('予測方法と指標の説明'):
+        st.dataframe(pd.DataFrame({'予測方法': list(VALIDATION_METHOD_NOTES), '内容': list(VALIDATION_METHOD_NOTES.values())}),
+                     hide_index=True, width='stretch')
+        st.markdown(
+            '- **打席の得点価値（ΔRE）** = 打席後の場面の RE24 − 打席前の場面の RE24 ＋ その打席で入った得点。打者1人の打席の価値\n'
+            '- **イニング終了までの得点（runs_after）** = その打席からイニングの終わりまでに入った得点（後の打者の分も含む）\n'
+            '- **RMSE** = √(平均((実際 − 予測)²))。小さいほど良い。1打席の結果は偶然の影響が大きいので、どの方法でも差は小さい\n'
+            '- **基準との差** = RMSE − 「RE24のみ」の RMSE。マイナスなら基準より良い。**95%区間**は試合を選び直して計算した範囲で、'
+            '区間全体がマイナスなら「偶然ではなく良い」と言える\n'
+            '- **平均誤差** = 平均(予測 − 実際)。プラスなら多めに予測している\n'
+            '- **log loss** = −平均(log 実際に起きた結果の確率)。結果の確率を出す方法（log5・機械学習）だけ。小さいほど良い')
+    if not sel:
+        st.warning('予測方法を1つ以上選んでください。')
+        return
+    shown = sel if 'RE24のみ' in sel else ['RE24のみ'] + sel
+
+    tab1, tab2, tab3, tab4 = st.tabs(['📋 精度の比較', '📈 予測と実際', '🔍 試合ごと', '👤 打者ごと'])
+    with tab1:
+        res = compare_methods(df, shown, target)
+        res.insert(1, '判定', res.apply(_verdict, axis=1))
+        best = res[res['予測方法'] != 'RE24のみ'].iloc[0]
+        st.markdown(f"**最もよく当たったのは「{best['予測方法']}」**（RMSE {best['RMSE']:.4f}、"
+                    f"基準との差 {best['基準との差']:+.4f}、95%区間 [{best['95%区間 下限']:+.4f}, {best['95%区間 上限']:+.4f}]）")
+        st.dataframe(res, hide_index=True, width='stretch', column_config={
+            'RMSE': st.column_config.NumberColumn(format='%.4f'),
+            '基準との差': st.column_config.NumberColumn(format='%+.4f'),
+            '95%区間 下限': st.column_config.NumberColumn(format='%+.4f'),
+            '95%区間 上限': st.column_config.NumberColumn(format='%+.4f'),
+            '基準より良い割合': st.column_config.NumberColumn(format='percent'),
+            '平均誤差': st.column_config.NumberColumn(format='%+.4f'),
+            'log loss': st.column_config.NumberColumn(format='%.4f')})
+        rr = res[res['予測方法'] != 'RE24のみ'].sort_values('基準との差')
+        fig = go.Figure(go.Bar(
+            x=rr['基準との差'], y=rr['予測方法'], orientation='h',
+            marker_color=['#2e7d32' if u < 0 else ('#c62828' if lo > 0 else '#9e9e9e')
+                          for lo, u in zip(rr['95%区間 下限'], rr['95%区間 上限'])],
+            error_x=dict(type='data', symmetric=False, array=rr['95%区間 上限'] - rr['基準との差'],
+                         arrayminus=rr['基準との差'] - rr['95%区間 下限'])))
+        fig.add_vline(x=0, line_dash='dash', line_color='gray')
+        fig.update_layout(title='「RE24のみ」との RMSE の差（左ほど良い。線は95%区間）', height=60 + 45 * len(rr),
+                          xaxis_title='RMSE の差', yaxis=dict(autorange='reversed'), margin=dict(l=10, r=10, t=50, b=40))
+        st.plotly_chart(fig, width='stretch')
+        st.caption('緑 = 区間全体がマイナス（基準より良い）、赤 = 区間全体がプラス（基準より悪い）、灰色 = 差ははっきりしない。'
+                   + ('テストが16試合と少ないので、区間が広くなります。' if test == 'postseason' else ''))
+
+    with tab2:
+        st.markdown('予測の小さい順に打席を10等分し、区間ごとに「予測の平均」と「実際の平均」を比べます。'
+                    '点が斜めの線に乗っていれば、予測の大きさが当たっています。')
+        cal_methods = st.multiselect('表示する予測方法', [m for m in shown if m != 'RE24のみ' or target == '得点'],
+                                     default=[m for m in ('アプリの式', '機械学習') if m in shown], key='val_cal')
+        fig = go.Figure()
+        lo_hi = []
+        for m in cal_methods:
+            ct = calibration_table(df, m, target)
+            lo_hi += [ct['予測の平均'].min(), ct['予測の平均'].max(), ct['実際の平均'].min(), ct['実際の平均'].max()]
+            fig.add_trace(go.Scatter(x=ct['予測の平均'], y=ct['実際の平均'], mode='lines+markers', name=m,
+                                     customdata=ct['打席'], hovertemplate='予測 %{x:.3f} / 実際 %{y:.3f}（%{customdata} 打席）'))
+        if lo_hi:
+            a, b = min(lo_hi), max(lo_hi)
+            fig.add_trace(go.Scatter(x=[a, b], y=[a, b], mode='lines', name='予測 = 実際',
+                                     line=dict(dash='dash', color='gray')))
+        fig.update_layout(xaxis_title='予測の平均', yaxis_title='実際の平均', height=450, margin=dict(t=30))
+        st.plotly_chart(fig, width='stretch')
+
+    with tab3:
+        games = (df.groupby('game_id').agg(日付=('日付', 'first'), ビジター=('ビジター', 'first'), ホーム=('ホーム', 'first'))
+                 .sort_values(['日付', 'game_id']))
+        gid = st.selectbox('試合', list(games.index), index=None, placeholder='試合を選んでください',
+                           format_func=lambda g: f"{games.at[g, '日付']}　{games.at[g, 'ビジター']} - {games.at[g, 'ホーム']}",
+                           key=f'val_game_{test}')
+        if gid is None:
+            st.info('試合を選ぶと、1打席ずつの予測と実際の結果を表示します。')
+        else:
+            g = df[df['game_id'] == gid]
+            gr = compare_methods(g, shown, target, n_boot=1)[['予測方法', 'RMSE', '基準との差', '平均誤差']]
+            st.markdown('**この試合での誤差**')
+            st.dataframe(gr, hide_index=True, width='stretch', column_config={
+                c: st.column_config.NumberColumn(format='%+.4f' if c != 'RMSE' else '%.4f') for c in ('RMSE', '基準との差', '平均誤差')})
+            cols = ['イニング', 'アウト', 'ランナー', '打者', '投手', '結果', target] + [f'{m}|{target}' for m in shown]
+            t = g[cols].rename(columns={target: f'実際（{target}）', **{f'{m}|{target}': m for m in shown}})
+            st.dataframe(t, hide_index=True, width='stretch', height=420,
+                         column_config={c: st.column_config.NumberColumn(format='%.3f')
+                                        for c in [f'実際（{target}）'] + shown})
+
+    with tab4:
+        st.markdown('テストの打席の **打席の得点価値（ΔRE）の合計** を、打者ごとに実際と予測で比べます。'
+                    '実際が予測より大きい打者は「予測以上に打った」打者です。')
+        min_pa = st.slider('最低打席', 5, 200, 10 if test == 'postseason' else 50, key=f'val_minpa_{test}')
+        pe = player_error_table(df, shown, min_pa)
+        if pe.empty:
+            st.info('条件に合う打者がいません。最低打席を下げてください。')
+        else:
+            m_main = st.selectbox('比べる予測方法', [m for m in shown if m != 'RE24のみ'],
+                                  index=[m for m in shown if m != 'RE24のみ'].index('アプリの式')
+                                  if 'アプリの式' in shown else 0, key='val_player_method')
+            pe['実際 − 予測'] = pe['実際'] - pe[m_main]
+            fig = px.scatter(pe, x=m_main, y='実際', hover_name='打者', hover_data={'打席': True},
+                             labels={m_main: f'予測の合計（{m_main}）', '実際': '実際の合計'})
+            a, b = float(min(pe[m_main].min(), pe['実際'].min())), float(max(pe[m_main].max(), pe['実際'].max()))
+            fig.add_trace(go.Scatter(x=[a, b], y=[a, b], mode='lines', name='予測 = 実際', line=dict(dash='dash', color='gray')))
+            fig.update_layout(height=450, margin=dict(t=30))
+            st.plotly_chart(fig, width='stretch')
+            corr = float(np.corrcoef(pe[m_main], pe['実際'])[0, 1]) if len(pe) > 2 else float('nan')
+            st.caption(f'予測の合計と実際の合計の相関係数 {corr:.2f}（{len(pe)} 人）')
+            st.dataframe(pe.drop(columns=['打者ID']).sort_values('実際 − 予測', ascending=False), hide_index=True,
+                         width='stretch', height=400,
+                         column_config={c: st.column_config.NumberColumn(format='%+.2f')
+                                        for c in ['実際', '実際 − 予測'] + shown})
+
+
 def page_woba(type_model):
     st.title('📈 条件別 wOBA')
     if type_model is None or 'pa' not in type_model:
@@ -1335,7 +1511,7 @@ def main():
         st.divider()
 
         # データの更新は手元のスクリプト（scraper.py など）で行う（2026-12-03 に設定ページを削除）
-        page_options = ['🔮 メイン（予測）', '🎮 試合シミュレーション', '📈 条件別 wOBA', '👥 選手成績']
+        page_options = ['🔮 メイン（予測）', '🎮 試合シミュレーション', '📈 条件別 wOBA', '👥 選手成績', '✅ 予測の検証']
         try:
             default_idx = page_options.index(st.session_state['current_page'])
         except ValueError:
@@ -1355,6 +1531,10 @@ def main():
                    '場面ごとの期待得点を推定します。')
 
     current = st.session_state['current_page']
+
+    if current == '✅ 予測の検証':   # 検証用の表だけ読むので、モデルを作る前に表示する
+        page_validation()
+        return
 
     if gh_cfg:
         src = (gh_cfg['token'], gh_cfg['repo_name'], gh_cfg['branch'])
